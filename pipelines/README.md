@@ -216,6 +216,7 @@ OK          dev-001-20261104T013238Z         imu=3000, gnss=300, frames_front=15
 
 | 症状 | 原因と対処 |
 |---|---|
+| discover（Spark 版は convert）が `argument --force: true / false を指定してください: true.` で失敗 | `-p force=true.` のような打ち間違い。パラメータの `enum` は UI の選択肢になるだけで、`argo submit -p` の値は検査されない（Argo v4.1.6 で確認）。変換器の引数の検査で、書き込む前に止まる。正しい値で投げ直す |
 | Pod が `ErrImagePull` / `ImagePullBackOff`、`describe` に `401 Unauthorized` | GHCR の pull 用トークンが無い / 権限不足。`GHCR_PULL_TOKEN`（read:packages）を確認して Secret `ghcr-pull` を作り直す（[02-pipeline.md](../docs/setup/02-pipeline.md) 手順 4） |
 | `ImagePullBackOff` で `no match for platform in manifest` | イメージの CPU アーキテクチャがノードと違う。`.env` の `CONVERTER_PLATFORM` をノードに合わせて（例: `linux/arm64`）ビルドし直す |
 | ワークフローが `Pending` のまま、`waiting for lock` | 同じデバイスの mcap-convert が動いている（デバイスごとの mutex）。`argo list -n mlops` で確認 |
