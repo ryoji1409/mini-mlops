@@ -1,0 +1,37 @@
+# Spark 版の変換のワークフロー（mcap-convert-spark）の Pod が使う ServiceAccount と権限。
+# ワークフローは SparkApplication を作って見張るだけ（driver / executor の Pod は Spark Operator と driver が作る）。
+# driver が使う ServiceAccount（spark-operator-spark）と、その権限は Spark Operator のチャートが作る。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spark-pipeline
+  namespace: mlops
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: spark-pipeline
+  namespace: mlops
+rules:
+  # Argo の executor が、ステップの結果（出力パラメータなど）を書き込むのに必要
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtaskresults"]
+    verbs: ["create", "patch"]
+  # SparkApplication（Kueue の data-processing キュー経由）を作り、状態を見張るのに必要
+  - apiGroups: ["sparkoperator.k8s.io"]
+    resources: ["sparkapplications"]
+    verbs: ["create", "get", "list", "watch", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: spark-pipeline
+  namespace: mlops
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: spark-pipeline
+subjects:
+  - kind: ServiceAccount
+    name: spark-pipeline
+    namespace: mlops

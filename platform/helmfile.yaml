@@ -12,6 +12,8 @@ repositories:
     url: https://argoproj.github.io/argo-helm
   - name: kuberay
     url: https://ray-project.github.io/kuberay-helm/
+  - name: spark-operator
+    url: https://kubeflow.github.io/spark-operator
 
 releases:
   # 分散ブロックストレージ。default StorageClass `longhorn` を作る。フェーズ 0 で導入。
@@ -83,3 +85,17 @@ releases:
     timeout: 600
     values:
       - values/kueue.yaml
+
+  # Spark のジョブの operator（SparkApplication → driver / executor の Pod）。Ray Data 版の変換との比較で導入（docs/setup/02b-spark-convert.md）。
+  # Kueue の data-processing キューに並べるので、Kueue の後に入れる（needs）
+  - name: spark-operator
+    namespace: spark-operator
+    createNamespace: true
+    chart: spark-operator/spark-operator
+    version: 2.6.0
+    needs:
+      - kueue-system/kueue
+    wait: true
+    timeout: 600
+    values:
+      - values/spark-operator.yaml

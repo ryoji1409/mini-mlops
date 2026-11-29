@@ -1,0 +1,47 @@
+# Kubeflow Spark Operator（チャート spark-operator 2.6.0 / イメージ ghcr.io/kubeflow/spark-operator/controller:2.6.0）の設定。
+# Ray Data 版の変換との比較（docs/setup/02b-spark-convert.md）で導入。
+#
+# SparkApplication（Spark のジョブの定義）を作ると、operator が spark-submit を実行して driver の Pod を立て、
+# driver が executor の Pod を立てる。Kueue の data-processing キューに並べる（Kueue が suspend を外すまで Pod を作らない）。
+#
+# 方針:
+#   - SparkApplication を受け付ける Namespace は mlops だけ（jobNamespaces）。webhook もこの Namespace だけを見る
+#   - Spark の Pod が使う ServiceAccount（spark-operator-spark）と権限（executor の Pod を作るなど）は、チャートが mlops に作る
+#   - メトリクス（Prometheus）は使わないので無効
+#
+# リソース予算: controller + webhook で limit 合計 512Mi（KubeRay operator と同じ 0.5GB 枠）
+
+image:
+  registry: ghcr.io
+  repository: kubeflow/spark-operator/controller
+  tag: "2.6.0"   # チャートの既定値（appVersion）と同じだが、明示して固定する
+
+hook:
+  image:
+    tag: "2.6.0"
+
+controller:
+  replicas: 1
+  # ワーカーのノードは CPU の空きが少ないので、requests を小さくする
+  resources:
+    requests: { cpu: 50m, memory: 96Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+
+webhook:
+  enable: true
+  replicas: 1
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: 250m, memory: 256Mi }
+
+spark:
+  jobNamespaces:
+    - mlops
+  serviceAccount:
+    create: true   # 名前は spark-operator-spark（SparkApplication の driver.serviceAccount で指定する）
+  rbac:
+    create: true
+
+prometheus:
+  metrics:
+    enable: false

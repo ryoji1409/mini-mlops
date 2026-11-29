@@ -520,3 +520,32 @@ Workflow select-and-curate -p sql=candidates ─▶ s3://curated/<名前>/v<N>/�
 | 部品 | requests / limits | 予算 |
 |---|---|---|
 | 埋め込みの Job | 2 CPU / 1536Mi、limit 2 CPU / 2560Mi、重みの emptyDir 上限 2Gi | data-processing キューの枠（2 CPU / 5.5Gi）の中。実測で 1 フレーム約 0.23 秒、メモリ最大約 0.9GB |
+
+## 追加検証 2b: Apache Spark での変換（Ray Data 版との比較）
+
+フェーズ 2 の変換を Spark でも作り、同じクラスタ・同じ入力で比べる（比較の結果は [ray-vs-spark.md](ray-vs-spark.md)）。
+
+```
+Argo（mcap-convert-spark）
+  ├─ convert: SparkApplication ──(Kueue: data-processing が受け入れる)──▶ Spark Operator が spark-submit
+  │              driver（1 Pod）: 未処理の判定・マニフェスト（Hadoop FileSystem API）
+  │              executor（2 Pod）: binaryFile で読んだ MCAP の解析・デコード（mapInArrow）→ Parquet を書く
+  │              s3a://raw ──▶ s3a://derived/spark/{telemetry,frames}/…/session=<id>/、_manifests/、_quarantine/
+  └─ compare: 同じイメージの Spark（local モード）で、Ray 版（s3a://derived）と Spark 版を照合
+```
+
+### 設計判断
+
+- **読み書きはすべて Spark の仕組みで行う**。executor の中で pyarrow や boto3 で S3 を触ると、S3 の設定が 2 か所に分かれ、
+  マネージドサービスへ持っていくときに書き換えが要る。小さなファイル（マニフェストなど）も Hadoop FileSystem API で読み書きする
+- **環境ごとの値はコードに書かない**。S3 の接続先・パス形式・認証の方法は SparkApplication の `sparkConf` に置く。
+  データの形式の決めごと（時刻を `TIMESTAMP(MICROS)` で書く、など）はコードに置く
+- **判定は書き込みの前に済ませる**。executor の中で例外を投げると Spark のジョブ全体が止まり、他のセッションも変換されない。
+  そこで「検査のパス」で事前チェック・件数の照合・変換の試行を行い、結果だけを集めて隔離・失敗を決めてから書く
+- **冪等性は Ray 版と同じ仕組み**（マニフェスト = 完了の印、入力の sha256 と変換器の版で判定）。書く前にそのセッションの古い出力を消し、
+  追記で書く（Spark の dynamic overwrite は、S3 用の書き込み方の magic committer と一緒に使えないため）
+- **S3 には一時ディレクトリを経由せずに書く**。Spark の既定の書き込み方は、一時ディレクトリに書いてから正式な場所へ移す。
+  S3 では「移す」がコピー + 削除になり、書く量が 2 倍になる（実際に SeaweedFS の volume の枠が尽きた）。
+  S3A の magic committer（マルチパートアップロードを最後に完了させるだけ）を sparkConf で選ぶ
+- **Ray 版の関数を使い回す**（MCAP の解釈・事前チェックの判定・デコード・列の作り方）。違いが「分散の仕組みと入出力」だけになり、比べやすい
+

@@ -1,0 +1,189 @@
+# MCAP 変換の Spark 版（Ray Data 版 mcap-convert との比較用）。
+#
+#   1. convert … SparkApplication を作り、Kubeflow Spark Operator が driver を、driver が executor を立てて変換する。
+#                 SparkApplication は Kueue の data-processing キューに並ぶ（Kueue が受け入れるまで Pod は作られない）。
+#                 出力は s3a://derived/spark（Ray 版の出力には触れない）。未処理のセッションが無ければすぐ終わる
+#   2. compare … Ray 版（s3a://derived）と Spark 版（s3a://derived/spark）の中身を、セッション・データセットごとに照合する。
+#                 同じイメージの Spark を local モード（Pod 1 つ）で動かす。違いがあればワークフローを失敗にする
+#
+# 実行:  argo submit -n mlops --from workflowtemplate/mcap-convert-spark --watch
+#        argo submit -n mlops --from workflowtemplate/mcap-convert-spark -p force=true        # 作り直し
+# 登録:  docs/setup/02b-spark-convert.md の手順（OWNER を GitHub のユーザー名に置き換えて kubectl apply）
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: mcap-convert-spark
+  namespace: mlops
+  labels:
+    app.kubernetes.io/part-of: mini-mlops
+spec:
+  entrypoint: main
+  serviceAccountName: spark-pipeline
+  imagePullSecrets:
+    - name: ghcr-pull
+  arguments:
+    parameters:
+      - name: spark-converter-image
+        # タグ = apps/spark-converter/pyproject.toml の version（= マニフェストに記録される変換器の版）
+        value: ghcr.io/OWNER/mini-mlops-spark-converter:0.1.1
+      - name: force
+        value: "false"
+        enum: ["false", "true"]
+        description: true にすると、変換済み・隔離済みのセッションも作り直す
+      - name: compare
+        value: "true"
+        enum: ["false", "true"]
+        description: true にすると、変換のあとに Ray 版の出力と照合する
+      - name: priority
+        value: low
+        enum: ["low", "high"]
+        description: Kueue の優先度（WorkloadPriorityClass）
+      - name: s3-endpoint
+        # S3 の接続先（ConfigMap pipeline-s3 の AWS_ENDPOINT_URL と同じ値）。
+        # Spark の s3a は環境変数ではなく Spark の設定で接続先を受け取るので、ここで渡す
+        value: http://seaweedfs-all-in-one.storage.svc:8333
+  # Ray 版の全デバイスの変換（mcap-convert、device-id 空）と同じロック名にして、同時に動かさない
+  # （同じ raw を読み、data-processing の枠を取り合うため。出力先は別なので、結果が混ざることはない）
+  synchronization:
+    mutexes:
+      - name: "mcap-convert-"
+  # ワークフロー全体の制限時間（6 時間）= Kueue での待ち時間 + 変換の実行時間（Ray 版と同じ）
+  activeDeadlineSeconds: 21600
+  ttlStrategy:
+    secondsAfterCompletion: 604800
+  podGC:
+    strategy: OnPodSuccess
+    deleteDelayDuration: 10m
+
+  templates:
+    - name: main
+      steps:
+        - - name: convert
+            template: convert
+        - - name: compare
+            template: compare
+            when: "{{workflow.parameters.compare}} == true"
+
+    # 1. SparkApplication を作って変換する。状態を見張り、成功 / 失敗をワークフローに反映する
+    - name: convert
+      outputs:
+        parameters:
+          # 作られた SparkApplication の名前（ログを見るとき: kubectl -n mlops logs <名前>-driver）
+          - name: sparkapp-name
+            valueFrom:
+              jsonPath: "{.metadata.name}"
+      resource:
+        action: create
+        # 持ち主をこのワークフローにする → ワークフローが消えると SparkApplication（と Pod）も消える
+        setOwnerReference: true
+        successCondition: status.applicationState.state == COMPLETED
+        # SUBMISSION_FAILED は spark-submit 自体の失敗（イメージが無い・設定の誤りなど）。
+        # Kueue で待っている間は状態が無いか SUSPENDED で、どちらにも当たらないので待ち続ける
+        failureCondition: status.applicationState.state in (FAILED, SUBMISSION_FAILED)
+        manifest: |
+          apiVersion: sparkoperator.k8s.io/v1beta2
+          kind: SparkApplication
+          metadata:
+            generateName: mcap-convert-spark-
+            labels:
+              app.kubernetes.io/part-of: mini-mlops
+              app.kubernetes.io/component: spark-converter
+              # Kueue: このアプリを入れるキュー（Namespace mlops の LocalQueue）と優先度
+              kueue.x-k8s.io/queue-name: data-processing
+              kueue.x-k8s.io/priority-class: "{{workflow.parameters.priority}}"
+          spec:
+            type: Python
+            pythonVersion: "3"
+            mode: cluster
+            sparkVersion: "4.2.1"
+            image: "{{workflow.parameters.spark-converter-image}}"
+            imagePullPolicy: IfNotPresent
+            imagePullSecrets:
+              - ghcr-pull
+            mainApplicationFile: local:///opt/spark-converter/main.py
+            arguments:
+              - convert
+              - --raw
+              - s3a://raw
+              - --out
+              - s3a://derived/spark
+              - "--force={{workflow.parameters.force}}"
+              - --image
+              - "{{workflow.parameters.spark-converter-image}}"
+            # 失敗してもやり直さない（やり直しはワークフローを流し直す。Ray 版と同じ）
+            restartPolicy:
+              type: Never
+            # 終わった SparkApplication（と driver の Pod）は 1 時間後に消える（ログはその間に見る）
+            timeToLiveSeconds: 3600
+            # S3 の設定は環境ごとに変わるので、すべてここ（Spark の設定）で渡す。コードには書かない。
+            # 認証は環境変数（Secret pipeline-s3-credentials の AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY）から。
+            # EMR などでは、この部分が IAM ロールなどの設定に置き換わる（docs/ray-vs-spark.md の対応表）
+            sparkConf:
+              spark.hadoop.fs.s3a.endpoint: "{{workflow.parameters.s3-endpoint}}"
+              spark.hadoop.fs.s3a.endpoint.region: us-east-1
+              spark.hadoop.fs.s3a.path.style.access: "true"
+              spark.hadoop.fs.s3a.connection.ssl.enabled: "false"
+              spark.hadoop.fs.s3a.aws.credentials.provider: software.amazon.awssdk.auth.credentials.EnvironmentVariableCredentialsProvider
+              # S3 への書き込み方: 一時ディレクトリに書いてから移す既定の方式は、S3 では「移す」がコピー + 削除になり、
+              # 書く量が 2 倍になる（SeaweedFS の volume の枠が足りなくなった）。S3A の magic committer は、
+              # マルチパートアップロードを最後に完了させるだけで、コピーしない（EMR の S3 用の committer と同じ考え方）
+              spark.hadoop.fs.s3a.committer.name: magic
+              spark.hadoop.fs.s3a.committer.magic.enabled: "true"
+              spark.sql.sources.commitProtocolClass: org.apache.spark.internal.io.cloud.PathOutputCommitProtocol
+              spark.sql.parquet.output.committer.class: org.apache.spark.internal.io.cloud.BindingParquetOutputCommitter
+              spark.sql.session.timeZone: UTC
+              # 動的割り当ては使わない（Kueue が対応していない。executor の数は下で固定）
+              spark.dynamicAllocation.enabled: "false"
+              spark.ui.enabled: "false"
+            # Pod のメモリ = memory（JVM のヒープ）+ memoryOverhead（JVM の外と Python）。requests = limits になる。
+            # CPU の requests は 500m（ワーカーのノードの requests の空きが 1 CPU 未満なので、1 CPU を要求すると置けない）
+            driver:
+              cores: 1
+              coreRequest: 500m
+              coreLimit: "1"
+              memory: 768m
+              memoryOverhead: 384m
+              serviceAccount: spark-operator-spark
+              labels:
+                app.kubernetes.io/part-of: mini-mlops
+              envFrom:
+                - configMapRef: { name: pipeline-s3 }
+                - secretRef: { name: pipeline-s3-credentials }
+            executor:
+              instances: 2
+              cores: 1
+              coreRequest: 500m
+              coreLimit: "1"
+              memory: 768m
+              # executor では MCAP の中身のデコードと Arrow の表づくりを Python で行うので、JVM の外の分を多めにとる。
+              # 512m ではフレームの変換中に OOMKilled になった（2026-11-29）→ 1024m（Pod 1792Mi）
+              memoryOverhead: 1024m
+              labels:
+                app.kubernetes.io/part-of: mini-mlops
+              envFrom:
+                - configMapRef: { name: pipeline-s3 }
+                - secretRef: { name: pipeline-s3-credentials }
+
+    # 2. Ray 版と照合する。同じイメージの Spark を local モードで動かす（Pod 1 つ。Kueue は通さない、検証用の軽い処理）
+    - name: compare
+      container:
+        image: "{{workflow.parameters.spark-converter-image}}"
+        command: [bash, -c]
+        args:
+          - >-
+            /opt/spark/bin/spark-submit --master "local[1]"
+            --conf spark.driver.memory=768m
+            --conf spark.hadoop.fs.s3a.endpoint="$AWS_ENDPOINT_URL"
+            --conf spark.hadoop.fs.s3a.endpoint.region="$AWS_REGION"
+            --conf spark.hadoop.fs.s3a.path.style.access=true
+            --conf spark.hadoop.fs.s3a.connection.ssl.enabled=false
+            --conf spark.hadoop.fs.s3a.aws.credentials.provider=software.amazon.awssdk.auth.credentials.EnvironmentVariableCredentialsProvider
+            --conf spark.sql.session.timeZone=UTC
+            --conf spark.ui.enabled=false
+            /opt/spark-converter/main.py compare --ray s3a://derived --spark s3a://derived/spark --fail-on-diff
+        envFrom:
+          - configMapRef: { name: pipeline-s3 }
+          - secretRef: { name: pipeline-s3-credentials }
+        resources:
+          requests: { cpu: 200m, memory: 1Gi }
+          limits: { cpu: "1", memory: 1536Mi }

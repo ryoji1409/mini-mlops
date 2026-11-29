@@ -24,11 +24,14 @@ master:
 volume:
   enabled: false
   # allInOne では先頭の dataDirs の maxVolumes が `-volume.max` として使われる。
-  # 64MB × 64 = 4GiB（PVC 5Gi に対して余裕を残す）
+  # volume はバケット（collection）ごとに 7 個ずつまとめて確保されるので、中身が少なくても枠を使い切る。
+  # 64 では 7 バケット × 7 個 + derived の増設で枠が無くなり、データは 2.2GB なのに
+  # 「No writable volumes and no free volumes left」で書き込みが 500 になった（Spark 版の変換、2026-11-29）→ 128 に。
+  # 枠は数の上限で、ディスクを先に確保するわけではない（容量の上限は PVC の大きさのまま）
   dataDirs:
     - name: data
       type: "persistentVolumeClaim"
-      maxVolumes: 64
+      maxVolumes: 128
 filer:
   enabled: false
 s3:

@@ -9,7 +9,7 @@
 #     チャートの既定では、kube-system 以外のほぼ全 Namespace の Job 作成が Kueue の webhook（failurePolicy: Fail）を通る。
 #     その場合、Kueue の Pod が落ちている間は longhorn-system や argo などでも Job を作れなくなる。
 #     基盤部品に一切影響させないため、webhook の対象そのものを絞る。
-#   - 使う連携（integrations）は 3 つだけ。Pod / Deployment / StatefulSet などは使わないので外す
+#   - 使う連携（integrations）は 4 つだけ。Pod / Deployment / StatefulSet などは使わないので外す
 #     （外すと、それらの webhook はチャートが作らない）。
 #
 # リソース予算: README の「方針」の「Kueue 0.5GB」以内（limit 512Mi）。
@@ -25,6 +25,11 @@ controllerManager:
     resources:
       requests: { cpu: 100m, memory: 256Mi }
       limits: { cpu: 500m, memory: 512Mi }
+  # ここで変更: Spark Operator の SparkApplication との連携（0.20.7 では Alpha で、既定は無効）。
+  # 有効にしないと、SparkApplication がキューを通らずにすぐ動いてしまう（Workload が作られない）
+  featureGates:
+    - name: SparkApplicationIntegration
+      enabled: true
 
 # Kueue 本体の設定ファイル（controller_manager_config.yaml）。
 # チャートの既定値をそのまま写し、「ここで変更」の部分だけ変えている（v0.20.7 では文字列でまるごと渡す形式）。
@@ -82,3 +87,4 @@ managerConfig:
         - "batch/job"                       # 確認用の Job（training の枠を埋めるダミーなど）
         - "ray.io/rayjob"                   # 変換（mcap-convert の RayJob）
         - "trainer.kubeflow.org/trainjob"   # フェーズ 4 の学習（Kubeflow Trainer v2）。CRD が入るまでは Kueue が待つだけ
+        - "sparkoperator.k8s.io/sparkapplication"   # Spark 版の変換（mcap-convert-spark）。上の featureGates も必要

@@ -1,0 +1,12 @@
+# ビルドの起点は apps/。この Dockerfile が使うのは converter/ と spark-converter/ だけ
+*
+!converter/pyproject.toml
+!converter/README.md
+!converter/src
+!spark-converter/pyproject.toml
+!spark-converter/uv.lock
+!spark-converter/README.md
+!spark-converter/src
+!spark-converter/tests
+**/__pycache__
+**/.venv

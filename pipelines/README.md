@@ -8,6 +8,7 @@
 | テンプレート | 内容 | フェーズ |
 |---|---|---|
 | `mcap-convert` | raw の MCAP を Ray Data で derived に変換し、DuckDB で検証する。RayJob は Kueue のキュー経由で動く | 2（3 で Kueue 経由に） |
+| `mcap-convert-spark` | 同じ変換を Spark（SparkApplication）で行い、`s3a://derived/spark` に書いて Ray 版の出力と照合する（比較用） | 2b |
 | `train-scene-classifier` | データセットを作り（curated）、シーン分類を分散学習し（TrainJob か RayJob）、閾値を超えたら MLflow に登録する | 4 |
 | `build-video-index` | 動画入り MCAP の GOP 索引（summary だけを Range GET）と、セグメントのタグ付け | 5 |
 | `select-and-curate` | 選別の SQL でセグメントを選び、サンプル一覧（manifest）とシャードを curated に作る | 5 |
@@ -84,6 +85,27 @@ video-index-and-embed:  [build-video-index の main: build-index ──▶ tag] 
 - 処理のログは Job 側（`kubectl -n mlops logs job/<ワークフロー名>-embed`）。`argo logs` には Job の終わりを待つ記録しか出ない
 - 手順は [docs/setup/06-embedding-search.md](../docs/setup/06-embedding-search.md)
 
+### mcap-convert-spark の流れ（Ray Data 版との比較）
+
+```
+convert（SparkApplication を作って待つ）──▶ compare（同じイメージの Spark を local モードで）
+  Kueue が受け入れたら driver 1 + executor 2         Ray 版（s3a://derived）と Spark 版（s3a://derived/spark）を
+  spark-converter convert → s3a://derived/spark      セッション・データセットごとに照合。違いがあれば失敗
+```
+
+| パラメータ | 既定 | 意味 |
+|---|---|---|
+| `spark-converter-image` | `ghcr.io/OWNER/mini-mlops-spark-converter:0.1.1` | 登録するときに OWNER を置き換える |
+| `force` | `false` | `true` なら変換済み・隔離済みのセッションも作り直す |
+| `compare` | `true` | `false` なら照合しない |
+| `priority` | `low` | Kueue の優先度 |
+| `s3-endpoint` | `http://seaweedfs-all-in-one.storage.svc:8333` | S3 の接続先（s3a は環境変数ではなく Spark の設定で受け取るので、ここで渡す） |
+
+- Ray 版の全デバイスの変換と同じロック（`mcap-convert-`）を使い、同時には動かさない
+- 未処理が 0 件でも SparkApplication は立ち上がる（判定を driver の中で行うため。Ray 版は discover ステップで判定してスキップ）
+- 処理のログは driver の Pod（`kubectl -n mlops logs <SparkApplication の名前>-driver`）。SparkApplication は終わってから 1 時間で消える
+- 手順は [docs/setup/02b-spark-convert.md](../docs/setup/02b-spark-convert.md)、比較は [docs/ray-vs-spark.md](../docs/ray-vs-spark.md)
+
 ### mcap-convert の流れ
 
 ```
@@ -131,6 +153,8 @@ discover ──(未処理 > 0)──▶ convert（RayJob を作って待つ）�
 | **Ray 合計** | **6Gi** | 予算 6GB（Kueue は requests の合計 1.6 CPU / 4.75Gi で枠を数える） |
 | discover / validate | 1 CPU / 512Mi | 短時間だけ動く。init / wait コンテナは別に 256Mi（Argo の executor 設定） |
 | 索引・タグ付け・選別の Job | 1 CPU / 768Mi | requests 200m / 256Mi |
+| Spark の driver / executor × 2 | 1 CPU / 1152Mi・1792Mi | requests 500m。メモリは memory（JVM のヒープ 768m）+ memoryOverhead（driver 384m / executor 1024m）で、requests = limits。Kueue の枠では合計 1.5 CPU / 4.63Gi。executor は 512m のとき OOMKilled になった |
+| Spark の照合（compare） | 1 CPU / 1536Mi | requests 200m / 1Gi。local モード（Pod 1 つ） |
 | 埋め込みの Job | 2 CPU / 2560Mi | requests 500m / 1536Mi（ノードの requests の空きが 1 CPU 未満のため）。実測で 1 フレーム約 0.23 秒（CPU 2 個）、メモリ最大約 0.9GB |
 
 ## 実行手順

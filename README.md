@@ -24,6 +24,7 @@ CPU だけの小さな Kubernetes クラスタで組み立てて動かす検証�
 | Kueue | 0.5GB |
 | KubeRay operator | 0.5GB |
 | Ray クラスタ（head + worker 2） | 6GB |
+| Spark Operator（比較用）と Spark のジョブ（driver + executor 2） | 0.5GB + 約 4.6GB（Ray クラスタと同時には動かさない） |
 | Kubeflow Trainer + 学習ジョブ（worker 2） | 4GB |
 | MLflow | 1GB |
 | その他（Qdrant / 監視など） | 必要になったフェーズで追加 |
@@ -51,6 +52,7 @@ CPU だけの小さな Kubernetes クラスタで組み立てて動かす検証�
 | 4 | CPU で分散学習（Kubeflow Trainer v2 / Ray Train）と MLflow による実験管理 | [docs/setup/04-training.md](docs/setup/04-training.md) |
 | 5 | 動画の索引・データの選別・高速な読み出し（H.265 の GOP 単位の Range GET、DuckDB による選別、経路ラスタ） | [docs/setup/05-video-index.md](docs/setup/05-video-index.md) |
 | 6 | 画像の埋め込み（SigLIP）と LanceDB での検索。検索結果の segment_id を選別に渡して学習用データセットにする | [docs/setup/06-embedding-search.md](docs/setup/06-embedding-search.md) |
+| 2b（追加検証） | フェーズ 2 の変換を Apache Spark（Spark Operator + Kueue）でも行い、Ray Data 版と比べる（[比較](docs/ray-vs-spark.md)） | [docs/setup/02b-spark-convert.md](docs/setup/02b-spark-convert.md) |
 
 用語は [docs/glossary.md](docs/glossary.md) にまとめています。
 
@@ -58,16 +60,17 @@ CPU だけの小さな Kubernetes クラスタで組み立てて動かす検証�
 
 | パス | 中身 |
 |---|---|
-| `docs/` | 手順書（`setup/`）、構成図とデータの流れ（architecture.md）、用語集（glossary.md） |
-| `platform/` | Helmfile で入れる基盤部品（Longhorn / SeaweedFS / Argo Workflows / KubeRay / Kueue / Kubeflow Trainer）、MLflow（`manifests/mlflow/`）、自前のマニフェスト（`manifests/`）、設定の雛形（`templates/`） |
+| `docs/` | 手順書（`setup/`）、構成図とデータの流れ（architecture.md）、用語集（glossary.md）、Ray Data と Spark の比較（ray-vs-spark.md） |
+| `platform/` | Helmfile で入れる基盤部品（Longhorn / SeaweedFS / Argo Workflows / KubeRay / Kueue / Kubeflow Trainer / Spark Operator）、MLflow（`manifests/mlflow/`）、自前のマニフェスト（`manifests/`）、設定の雛形（`templates/`） |
 | `apps/mcap-generator/` | 合成 MCAP 生成器（uv プロジェクト、ホストで実行。`--video` で H.265 の動画・予定ルート・正解値も） |
 | `apps/converter/` | MCAP → Parquet 変換器（Ray Data、uv プロジェクト + Dockerfile） |
+| `apps/spark-converter/` | 同じ変換の Apache Spark 版（PySpark、変換器の関数を使い回す）と、Ray 版との照合（uv プロジェクト + Dockerfile） |
 | `apps/dataset-builder/` | 学習用データセットの作成（derived + raw → curated、バージョン付き。uv プロジェクト + Dockerfile） |
 | `apps/indexer/` | 動画の GOP 索引（MCAP の summary だけを Range GET）、セグメントのタグ付け、DuckDB の SQL による選別とサンプル一覧（uv プロジェクト + Dockerfile） |
 | `apps/navi-raster/` | 経路ラスタ（予定ルートを自分中心・進行方向が上の画像にする）を描くライブラリ |
 | `apps/trainer/` | シーン分類の分散学習（PyTorch CPU + DDP。torchrun / Ray Train）、モデル登録、系譜の確認、動画のサンプルを Range GET + 先読みで読むローダー（uv プロジェクト + Dockerfile） |
 | `apps/embedder/` | キーフレームの画像埋め込み（SigLIP、重みは MLflow のモデルレジストリ）、LanceDB の表、テキスト・画像での検索と precision@k の評価（uv プロジェクト + Dockerfile） |
 | `apps/mlflow-server/` | MLflow トラッキングサーバーのイメージ（公式イメージ + boto3） |
-| `pipelines/` | Argo WorkflowTemplate（mcap-convert: 変換、train-scene-classifier: データセット作成 → 学習 → 登録、build-video-index / select-and-curate: 動画の索引・選別、embed-video / video-index-and-embed: 埋め込み） |
+| `pipelines/` | Argo WorkflowTemplate（mcap-convert: 変換、train-scene-classifier: データセット作成 → 学習 → 登録、build-video-index / select-and-curate: 動画の索引・選別、embed-video / video-index-and-embed: 埋め込み、mcap-convert-spark: Spark 版の変換と照合） |
 | `scripts/` | 手作業では難しい処理だけのスクリプト（MCAP の検証、raw へのアップロード） |
 | `output/` | 生成した MCAP の置き場（.gitignore 済み） |

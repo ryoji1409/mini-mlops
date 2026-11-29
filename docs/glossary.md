@@ -1,6 +1,6 @@
 # 用語集
 
-フェーズ 5（動画の索引・データの選別・高速な読み出し）とフェーズ 6（画像の埋め込みと検索）で出てくる用語と、それを扱っているファイル。
+フェーズ 5（動画の索引・データの選別・高速な読み出し）、フェーズ 6（画像の埋め込みと検索）、追加検証 2b（Spark での変換）で出てくる用語と、それを扱っているファイル。
 
 | 用語 | 意味 | 対応するファイル |
 |---|---|---|
@@ -28,3 +28,9 @@
 | ゼロショット | そのための学習をしていない分類・検索を、言葉で指示するだけで行うこと。SigLIP は画像と文章の組で学習してあるので、「night」という文に近い画像を探すだけで、夜のシーンの分類器を作らずに夜のシーンを探せる | [search.py](../apps/embedder/src/embedder/search.py)（`--text`）、[evaluate.py](../apps/embedder/src/embedder/evaluate.py) |
 | precision@k | 上位 k 件のうち、正解だった割合。例: "night" の上位 10 件のうち 9 件が本当に夜なら precision@10 = 0.9。でたらめに k 件選んだときの期待値（全体のうち正解の割合）と並べて見る | [evaluate.py](../apps/embedder/src/embedder/evaluate.py)（`evaluate`、`DEFAULT_QUERIES`） |
 | モデルレジストリ | MLflow の、モデルの版とエイリアスを管理する仕組み。埋め込みのモデルの重みもここに置き、エイリアス `embedding` で使う版を決める（重みを毎回インターネットから取らない） | [apps/embedder/src/embedder/registry.py](../apps/embedder/src/embedder/registry.py)（`register_model`、`resolve_model`） |
+| Apache Spark | 大きなデータを、たくさんのマシンで分けて処理する仕組み。表（DataFrame）に対する読み込み・変換・書き込みを書くと、Spark が仕事を分けて executor に配る。EMR・Glue などのマネージドサービスでも同じコードを動かせる | [apps/spark-converter/](../apps/spark-converter/README.md)、[docs/ray-vs-spark.md](ray-vs-spark.md) |
+| driver / executor | Spark のジョブの 2 つの役割。driver は全体の段取り（何をどう分けるか）をして結果を集め、executor は分けられた仕事を実際に行う。このリポジトリでは driver 1 + executor 2 の Pod | [pipelines/mcap-convert-spark.yaml](../pipelines/mcap-convert-spark.yaml)（`driver` / `executor`） |
+| SparkApplication | Kubeflow Spark Operator が扱う、Spark のジョブの定義（Kubernetes のリソース）。作ると operator が spark-submit を実行して driver の Pod を立て、driver が executor の Pod を立てる。Kueue のキューに並べられる | [pipelines/mcap-convert-spark.yaml](../pipelines/mcap-convert-spark.yaml)、[platform/values/spark-operator.yaml](../platform/values/spark-operator.yaml) |
+| s3a | Spark（Hadoop）から S3 を読み書きする部品と、その URI の形（`s3a://バケット/キー`）。接続先・認証は Spark の設定（`spark.hadoop.fs.s3a.*`）で渡す。hadoop-aws と AWS SDK の jar が要る | [apps/spark-converter/Dockerfile](../apps/spark-converter/Dockerfile)（jar）、[pipelines/mcap-convert-spark.yaml](../pipelines/mcap-convert-spark.yaml)（`sparkConf`） |
+| binaryFile | ファイルの中身を丸ごと 1 行（`content` 列のバイト列）として読む、Spark の読み込みの形式。Spark に MCAP の読み込みが無いので、これで読んで自前で解析する。1 ファイル 2GB まで | [apps/spark-converter/src/spark_converter/job.py](../apps/spark-converter/src/spark_converter/job.py)（`run_convert`） |
+| mapInArrow | Spark の表を、Python の関数に Arrow の形でまとめて渡し、返ってきた表を新しい DataFrame にする仕組み。1 行ずつではなくまとめて渡すので速い。MCAP の解析・デコードはこの中（executor）で行う | [job.py](../apps/spark-converter/src/spark_converter/job.py)（`_check_batches` / `_dataset_batches`） |

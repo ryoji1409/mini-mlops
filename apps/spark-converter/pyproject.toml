@@ -1,0 +1,53 @@
+[project]
+name = "spark-converter"
+version = "0.1.1"
+description = "MCAP → Parquet 変換を Apache Spark（PySpark）で行う。Ray Data 版（apps/converter）との比較用。"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+# バージョンは固定する（公開から 2 週間以上たった版）。変換器（apps/converter）と共通のものは同じ版
+dependencies = [
+    # MCAP の解釈・事前チェックの判定・デコード・列の作り方・記録の照合は、Ray 版の変換器の関数を使い回す
+    "converter",
+    "mcap==1.6.0",
+    "numpy==2.2.6",
+    # PySpark の mapInArrow / Arrow の変換が要求する（使うのは Arrow だが、import の確認で必須になっている）。変換器と同じ版
+    "pandas==2.3.3",
+    "pillow==13.0.0",
+    "protobuf==6.33.6",
+    "pyarrow==23.0.1",
+]
+
+[project.scripts]
+# ホストで試すとき用。クラスタでは spark-submit で /opt/spark-converter/main.py を起動する
+spark-converter = "spark_converter.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    # ホストでの型の補完・テスト用。イメージでは Spark 本体（/opt/spark/python）のものを使うので入れない
+    "pyspark==4.2.1",
+]
+
+[tool.uv.sources]
+# editable: ホストでは ../converter のソースをそのまま使う
+converter = { path = "../converter", editable = true }
+
+[tool.uv]
+# 変換器の依存のうち Ray は使わない（Spark で動かすので）。決して当てはまらない条件を付けて、入らないようにする
+override-dependencies = [
+    "ray[data]; sys_platform == 'never'",
+]
+# 変換器と揃える間接依存
+constraint-dependencies = [
+    "lz4==4.4.5",
+    "pandas==2.3.3",
+    "zstandard==0.23.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]

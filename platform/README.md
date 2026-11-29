@@ -12,11 +12,12 @@
 | `kuberay-operator` | `ray-system` | `kuberay/kuberay-operator` 1.7.2 | RayJob / RayCluster の operator（Ray Data の変換ジョブを動かす） | 2 |
 | `kueue` | `kueue-system` | `oci://registry.k8s.io/kueue/charts/kueue` 0.20.7 | ジョブのキューイング（クォータの枠が空いたらジョブを受け入れる） | 3 |
 | `kubeflow-trainer` | `kubeflow-system` | `oci://ghcr.io/kubeflow/charts/kubeflow-trainer` 2.4.0（JobSet v0.13.0 を同梱） | 分散学習の operator（TrainJob → JobSet → Pod） | 4 |
+| `spark-operator` | `spark-operator` | `spark-operator/spark-operator` 2.6.0 | Spark のジョブの operator（SparkApplication → driver / executor の Pod）。Ray Data 版との比較用 | 2b |
 
 | Kustomize | 中身 | フェーズ |
 |---|---|---|
 | `manifests/longhorn-check/` | Longhorn の動作確認用（Namespace `longhorn-check`、テスト用 PVC 1Gi と Pod） | 0 |
-| `manifests/pipelines/` | Namespace `mlops`、ServiceAccount `mcap-pipeline` と最小限の Role、S3 接続先の ConfigMap、既定リソースの LimitRange | 2 |
+| `manifests/pipelines/` | Namespace `mlops`、ServiceAccount `mcap-pipeline` と最小限の Role、S3 接続先の ConfigMap、既定リソースの LimitRange。後のフェーズのワークフロー用の ServiceAccount（train / curate / spark-pipeline） | 2 |
 | `manifests/kueue/` | Kueue のキュー定義（ResourceFlavor・Cohort・ClusterQueue 2 つ・LocalQueue 2 つ・WorkloadPriorityClass 2 つ）と Namespace `training` | 3 |
 | `manifests/kueue-check/` | Kueue の確認用の Job（training の枠を埋めるダミー、queue-name の無い Job）。Kustomize ではなく 1 ファイルずつ `kubectl create -f` | 3 |
 | `manifests/kueue-preemption-test/` | （任意）プリエンプションを有効にした観察用のキュー。観察が終わったら消す | 3 |
@@ -70,11 +71,20 @@
 - **基盤部品には関わらない**: `kueue.x-k8s.io/queue-name` ラベルの無いジョブは管理しない（`manageJobsWithoutQueueName: false`）。
   さらに webhook の対象 Namespace を `mlops` と `training` に限る（`managedJobsNamespaceSelector`）。
   チャートの既定のままだと、Kueue が落ちている間は他の Namespace でも Job を作れなくなるため（`failurePolicy: Fail`）。
-- 使う連携: `batch/job`、`ray.io/rayjob`、`trainer.kubeflow.org/trainjob`（フェーズ 4。Trainer の CRD が入ると Kueue が自動で有効にする）。
+- 使う連携: `batch/job`、`ray.io/rayjob`、`trainer.kubeflow.org/trainjob`（フェーズ 4。Trainer の CRD が入ると Kueue が自動で有効にする）、
+  `sparkoperator.k8s.io/sparkapplication`（Spark 版の変換。0.20.7 では Alpha なので、機能フラグ `SparkApplicationIntegration` も有効にしている）。
 - **waitForPodsReady**: 受け入れてから 10 分以内に全 Pod が揃わなければ、いったん戻して並び直す（3 回まで）。
 - キュー: Cohort `mlops` に ClusterQueue `data-processing`（2 CPU / 5.5Gi、変換 1 本分）と `training`（2 CPU / 4.5Gi）。
   互いに空き枠を借りられる（借りる上限は相手の枠全部）。プリエンプションは使わない。優先度は `high`（1000）/ `low`（100）。
   値の決め方は [docs/architecture.md](../docs/architecture.md) の「フェーズ 3」。
+
+### Spark Operator の構成（`values/spark-operator.yaml`）
+
+- イメージ `ghcr.io/kubeflow/spark-operator/controller:2.6.0`（controller と webhook）。limit は controller 256Mi + webhook 256Mi（予算 0.5GB）。
+- SparkApplication を受け付けるのは Namespace `mlops` だけ（`spark.jobNamespaces`）。webhook も mlops の Spark の Pod だけを見る。
+- driver の Pod が使う ServiceAccount `spark-operator-spark`（executor の Pod を作る権限付き）は、チャートが mlops に作る。
+- Kueue の data-processing キューに並べる（SparkApplication に `kueue.x-k8s.io/queue-name` ラベル）。動的割り当ては使わない（Kueue が対応していない）。
+- 手順は [docs/setup/02b-spark-convert.md](../docs/setup/02b-spark-convert.md)。
 
 ### Kubeflow Trainer の構成（`values/kubeflow-trainer.yaml`、`manifests/training/`）
 
@@ -115,6 +125,7 @@
 | 2 | [docs/setup/02-pipeline.md](../docs/setup/02-pipeline.md) | `manifests/pipelines`、Secret、`argo-workflows`・`kuberay-operator` |
 | 3 | [docs/setup/03-kueue.md](../docs/setup/03-kueue.md) | `kueue`、`manifests/kueue` |
 | 4 | [docs/setup/04-training.md](../docs/setup/04-training.md) | `kubeflow-trainer`、`manifests/mlflow`・`manifests/training`、Secret |
+| 2b（追加検証） | [docs/setup/02b-spark-convert.md](../docs/setup/02b-spark-convert.md) | `kueue` の更新（Spark 連携）、`spark-operator`、`manifests/pipelines`（spark-pipeline） |
 
 Helmfile は `-l name=<リリース名>` で 1 つずつ入れられます。`-l` なしの `helmfile -f platform/helmfile.yaml apply` は全リリースを入れます
 （SeaweedFS は `needs` で Longhorn の後、Longhorn は `wait` で起動を待つ）。
@@ -178,7 +189,7 @@ serviceaccount/mcap-pipeline、role/mcap-pipeline、configmap/pipeline-s3、secr
 | Pod が `ContainerCreating` のまま、`describe` に `secret "seaweedfs-s3-config" not found` | Secret を作る前にインストールした。[01-storage.md](../docs/setup/01-storage.md) 手順 2 を実行すれば自動で起動が進む |
 | PVC が `Pending` | StorageClass `longhorn` が無い / Longhorn が不調。`kubectl get sc` を確認。別の StorageClass を使うなら values の `allInOne.data.storageClass` を変更 |
 | `aws s3 ...` で `InvalidAccessKeyId` / `SignatureDoesNotMatch` | `.env` のキーと Secret の中身が食い違っている。[01-storage.md](../docs/setup/01-storage.md) 手順 2 をやり直し、`kubectl -n storage rollout restart deploy/seaweedfs-all-in-one` で再起動 |
-| アップロードで `No free volumes left` / `failed to assign` | SeaweedFS はバケット（collection）ごとに volume を確保するため、上限に達した。values の `master.volumeSizeLimitMB` と `volume.dataDirs[0].maxVolumes` を調整（積が PVC サイズを超えないように）。既定の 1000MB のままだと 5Gi ではすぐ足りなくなるので 64MB にしている |
+| アップロードで `No free volumes left` / `failed to assign` | SeaweedFS はバケット（collection）ごとに volume を確保するため、上限に達した。values の `master.volumeSizeLimitMB` と `volume.dataDirs[0].maxVolumes` を調整。既定の 1000MB のままだと 5Gi ではすぐ足りなくなるので 64MB にしている。バケットごとに 7 個ずつ確保されるため、データが少なくても 64 個の枠は尽きる（2026-11-29、データ 2.2GB で発生）→ 128 個に。枠は数の上限で、容量の上限は PVC の大きさ。`kubectl -n storage exec deploy/seaweedfs-all-in-one -- wget -qO- http://localhost:9333/dir/status` の `Free` で空きを確認 |
 | Pod が `OOMKilled` | limit 1Gi を超えた。`kubectl -n storage top pod` で確認し、予算の範囲で limit と `GOMEMLIMIT` を上げる |
 | `helmfile apply` で `Error: no matches for kind ...` などチャート取得のエラー | `helm repo update` 後に再実行。チャート版は `helmfile.yaml` で固定しているので、勝手に上がることはない |
 | `argo-workflows` の apply が `crd-install` Job で止まる | 完全版 CRD をフック Job（`argo-workflows-crd-install`）で入れている。`kubectl -n argo logs job/argo-workflows-crd-install` を確認。イメージ取得に失敗しているなら時間をおいて再実行 |
