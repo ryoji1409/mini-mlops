@@ -1,0 +1,64 @@
+# Trino（SQL のクエリエンジン）の Helm values。chart 1.45.0（Trino 484）。フェーズ 7 で導入。
+# Polaris（Iceberg の REST カタログ）の表を SQL で読む・保守する（小さなファイルをまとめる・古いスナップショットの整理など）。
+# AWS では Athena（Trino ベース）に相当する。
+# この環境では coordinator 1 台がワーカーも兼ねる（メモリが小さいので worker の Pod は作らない）。
+
+image:
+  repository: trinodb/trino
+  tag: "484"
+
+server:
+  workers: 0
+  node:
+    environment: minimlops
+  config:
+    query:
+      # クラスタ全体で 1 クエリが使ってよいメモリ（coordinator 1 台なので、その 1 台分以下）
+      maxMemory: "1GB"
+
+coordinator:
+  jvm:
+    maxHeapSize: "2G"
+  config:
+    # coordinator でもクエリを実行する（worker が 0 台なので必須）
+    nodeScheduler:
+      includeCoordinator: true
+    query:
+      maxMemoryPerNode: "1GB"
+    memory:
+      heapHeadroomPerNode: "512MB"
+  # requests = limits。JVM のヒープ 2G + ヒープ外（スレッド・メタスペース・ネイティブのバッファ）
+  resources:
+    requests:
+      cpu: 500m
+      memory: 3Gi
+    limits:
+      cpu: "2"
+      memory: 3Gi
+
+# 既定の tpch / tpcds（試し用のデータ）は入れない。カタログは iceberg だけ
+catalogs:
+  # Polaris の Iceberg REST カタログ。接続先・資格情報は環境変数（Secret trino-iceberg）から ${ENV:…} で読む
+  iceberg: |
+    connector.name=iceberg
+    iceberg.catalog.type=rest
+    iceberg.rest-catalog.uri=http://polaris.lakehouse.svc:8181/api/catalog
+    iceberg.rest-catalog.warehouse=mini_mlops
+    iceberg.rest-catalog.security=OAUTH2
+    iceberg.rest-catalog.oauth2.server-uri=http://polaris.lakehouse.svc:8181/api/catalog/v1/oauth/tokens
+    iceberg.rest-catalog.oauth2.credential=${ENV:POLARIS_CREDENTIAL}
+    iceberg.rest-catalog.oauth2.scope=PRINCIPAL_ROLE:ALL
+    # SeaweedFS には STS が無く、Polaris は一時的な資格情報を配れない → Trino は自分のキーで S3 に直接つなぐ
+    iceberg.rest-catalog.vended-credentials-enabled=false
+    fs.native-s3.enabled=true
+    s3.endpoint=http://seaweedfs-all-in-one.storage.svc:8333
+    s3.path-style-access=true
+    s3.region=us-east-1
+    s3.aws-access-key=${ENV:AWS_ACCESS_KEY_ID}
+    s3.aws-secret-key=${ENV:AWS_SECRET_ACCESS_KEY}
+
+# Secret trino-iceberg: POLARIS_CREDENTIAL（<client_id>:<client_secret>）、AWS_ACCESS_KEY_ID、AWS_SECRET_ACCESS_KEY
+# （docs/setup/07-iceberg.md 手順 4。コミットしない）
+envFrom:
+  - secretRef:
+      name: trino-iceberg

@@ -1,0 +1,21 @@
+# Iceberg のカタログ（Apache Polaris）の接続先（秘密ではない情報）。フェーズ 7 で導入。
+# 変換器（apps/converter の lake.py）は PyIceberg の書き方の環境変数 PYICEBERG_CATALOG__MINI_MLOPS__* で読む。
+# 資格情報（…__CREDENTIAL = <client_id>:<client_secret>）は Secret pipeline-iceberg-credentials（docs/setup/07-iceberg.md 手順 5）。
+# S3 のキーは、今までどおり Secret pipeline-s3-credentials の AWS_ACCESS_KEY_ID など（PyIceberg も同じ環境変数を使う）。
+# AWS では、URI・WAREHOUSE を Glue Data Catalog / S3 Tables の REST の口に替え、S3__ENDPOINT を消せばよい想定。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pipeline-iceberg
+  namespace: mlops
+data:
+  PYICEBERG_CATALOG__MINI_MLOPS__TYPE: rest
+  PYICEBERG_CATALOG__MINI_MLOPS__URI: http://polaris.lakehouse.svc:8181/api/catalog
+  # Polaris のカタログ名
+  PYICEBERG_CATALOG__MINI_MLOPS__WAREHOUSE: mini_mlops
+  PYICEBERG_CATALOG__MINI_MLOPS__SCOPE: PRINCIPAL_ROLE:ALL
+  PYICEBERG_CATALOG__MINI_MLOPS__S3__ENDPOINT: http://seaweedfs-all-in-one.storage.svc:8333
+  PYICEBERG_CATALOG__MINI_MLOPS__S3__REGION: us-east-1
+  # 空にして、カタログに一時的な S3 の資格情報を配ってもらう要求（vended-credentials）を外す。
+  # SeaweedFS には STS が無く、Polaris は配れない（要求したままだと表を作れない）
+  PYICEBERG_CATALOG__MINI_MLOPS__HEADER__X_ICEBERG_ACCESS_DELEGATION: ""

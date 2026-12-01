@@ -104,7 +104,19 @@ def make_ray_derived(raw: Path, out: Path) -> Path:
     tmp = out / "ray-derived.tmp"
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
-    env = {**os.environ, "RAW_URI": str(raw), "DERIVED_URI": str(tmp)}
+    # Ray 版はフェーズ 7 から telemetry を Iceberg の表に書く。照合に使うのは frames（Parquet）だけなので、
+    # 表のカタログは使い捨ての SQLite（作業用のディレクトリの中）にする
+    iceberg = out / "ray-iceberg"
+    shutil.rmtree(iceberg, ignore_errors=True)
+    iceberg.mkdir()
+    env = {
+        **os.environ,
+        "RAW_URI": str(raw),
+        "DERIVED_URI": str(tmp),
+        "PYICEBERG_CATALOG__MINI_MLOPS__TYPE": "sql",
+        "PYICEBERG_CATALOG__MINI_MLOPS__URI": f"sqlite:///{iceberg}/catalog.db",
+        "PYICEBERG_CATALOG__MINI_MLOPS__WAREHOUSE": f"file://{iceberg}",
+    }
     # Ray は uv で動かすとき「作業ディレクトリ = プロジェクト」であることを求めるので、cwd を変換器のディレクトリにする
     subprocess.run([_uv(), "run", "converter", "convert"], check=True, env=env, cwd=CONVERTER_DIR)
     tmp.rename(derived)

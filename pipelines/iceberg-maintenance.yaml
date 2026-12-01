@@ -1,0 +1,66 @@
+# Iceberg の表（telemetry.imu / telemetry.gnss）の保守（フェーズ 7）。Trino の SQL で行う。
+#
+#   1. optimize            … 小さなファイルをまとめる（1 セッション 1 ファイルで書くので、ファイルが細かくなる）
+#   2. expire_snapshots    … 古いスナップショット（表の過去の版）を消す。その版だけが参照していたファイルも消える
+#   3. remove_orphan_files … どのスナップショットからも参照されていないファイル（変換が途中で落ちて、コミットされなかった分など）を消す
+# 最後に、表ごとのスナップショット数・ファイル数を出す（保守の前後で比べる）。
+#
+# 保持期間（retention）より新しいスナップショット・ファイルは消さない。既定は Trino の下限と同じ 7d。
+# 動作確認で今すぐ消したいときは -p retention=0s（Trino の下限をセッションの設定で同じ値に下げてから実行する）。
+# 変換（mcap-convert）と同時に動かすと、コミットが衝突することがある。変換器は自動でやり直すが、optimize が失敗したら流し直す。
+#
+# 実行:  argo submit -n mlops --from workflowtemplate/iceberg-maintenance --watch
+#        argo submit -n mlops --from workflowtemplate/iceberg-maintenance -p retention=0s
+# 登録:  kubectl apply -f pipelines/iceberg-maintenance.yaml（docs/setup/07-iceberg.md 手順 10）
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: iceberg-maintenance
+  namespace: mlops
+  labels:
+    app.kubernetes.io/part-of: mini-mlops
+spec:
+  entrypoint: maintain
+  serviceAccountName: mcap-pipeline
+  arguments:
+    parameters:
+      - name: retention
+        value: 7d
+        description: これより新しいスナップショット・ファイルは消さない（Trino の期間の書き方。例 7d、1h、0s）
+      - name: trino-image
+        # Trino のサーバーと同じ版（platform/values/trino.yaml）。CLI（trino コマンド）が入っている
+        value: trinodb/trino:484
+  activeDeadlineSeconds: 3600
+  ttlStrategy:
+    secondsAfterCompletion: 604800
+  podGC:
+    strategy: OnPodSuccess
+    deleteDelayDuration: 10m
+
+  templates:
+    - name: maintain
+      container:
+        image: "{{workflow.parameters.trino-image}}"
+        command: [bash, -c]
+        # 表ごとに 3 つの保守を順に行う。どれかが失敗したらそこで止める（set -e）
+        args:
+          - |
+            set -euo pipefail
+            R="{{workflow.parameters.retention}}"
+            run() {
+              echo "== $1"
+              trino --server http://trino.lakehouse.svc:8080 --catalog iceberg --schema telemetry \
+                --session "iceberg.expire_snapshots_min_retention=$R" \
+                --session "iceberg.remove_orphan_files_min_retention=$R" \
+                --output-format ALIGNED --execute "$1"
+            }
+            for t in imu gnss; do
+              run "SELECT '$t' AS tbl, (SELECT count(*) FROM \"$t\$snapshots\") AS snapshots, (SELECT count(*) FROM \"$t\$files\") AS files"
+              run "ALTER TABLE $t EXECUTE optimize"
+              run "ALTER TABLE $t EXECUTE expire_snapshots(retention_threshold => '$R')"
+              run "ALTER TABLE $t EXECUTE remove_orphan_files(retention_threshold => '$R')"
+              run "SELECT '$t' AS tbl, (SELECT count(*) FROM \"$t\$snapshots\") AS snapshots, (SELECT count(*) FROM \"$t\$files\") AS files"
+            done
+        resources:
+          requests: { cpu: 100m, memory: 512Mi }
+          limits: { cpu: "1", memory: 512Mi }

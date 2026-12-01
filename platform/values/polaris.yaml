@@ -1,0 +1,69 @@
+# Apache Polaris（Iceberg の REST カタログ）の Helm values。chart 1.9.0。フェーズ 7 で導入。
+# どの表がどこ（S3 のどのパス）にあるかを管理する。AWS では Glue Data Catalog / S3 Tables（どちらも Iceberg REST の口がある）に相当する。
+# 先に platform/manifests/lakehouse（PostgreSQL）、Secret（docs/setup/07-iceberg.md 手順 1）、初期化の Job（手順 3）が要る。
+
+image:
+  repository: apache/polaris
+  tag: "1.9.0"
+
+# Polaris 自身のデータ（カタログ・表の一覧・権限）は PostgreSQL に置く（既定の in-memory は再起動で消える）
+persistence:
+  type: relational-jdbc
+  relationalJdbc:
+    additionalProperties:
+      # PostgreSQL の中のスキーマ名。postgres-init（platform/manifests/lakehouse/postgres.yaml）で作ってある
+      currentSchema: polaris_schema
+    # Secret polaris-db: username / password / jdbcUrl（例 jdbc:postgresql://postgres.lakehouse.svc:5432/polaris?currentSchema=polaris_schema）
+    secret:
+      name: polaris-db
+      username: username
+      password: password
+      jdbcUrl: jdbcUrl
+
+# Polaris 自身が S3 に読み書きするときのキー（表を作るときに metadata.json を書くなど）。
+# SeaweedFS のキーを Secret polaris-storage に入れる（コミットしない）。
+# SeaweedFS には STS（一時的な資格情報を発行する仕組み）が無いので、Polaris からクライアントへの資格情報の配布は使わない
+# （カタログの設定 stsUnavailable: true。クライアントは自分のキーで S3 に直接つなぐ）
+storage:
+  secret:
+    name: polaris-storage
+    awsAccessKeyId: awsAccessKeyId
+    awsSecretAccessKey: awsSecretAccessKey
+
+# 上の storage.secret（polaris.storage.aws.*）だけでは、表を作るとき（metadata.json を書く）に使われなかった
+# （クラスタで「Unable to load credentials from any of the providers in the chain」。2026-12-01）。
+# AWS SDK の標準の環境変数でも同じキーを渡す（手元の確認ではこちらで動いた）
+extraEnv:
+  - name: AWS_REGION
+    value: us-east-1
+  - name: AWS_ACCESS_KEY_ID
+    valueFrom:
+      secretKeyRef:
+        name: polaris-storage
+        key: awsAccessKeyId
+  - name: AWS_SECRET_ACCESS_KEY
+    valueFrom:
+      secretKeyRef:
+        name: polaris-storage
+        key: awsSecretAccessKey
+
+realmContext:
+  realms:
+    - POLARIS
+
+# サービスの開示は ClusterIP のまま（クラスタ内の Trino・変換器だけが使う。確認は port-forward）
+service:
+  type: ClusterIP
+
+# requests = limits（Quarkus の JVM はコンテナのメモリの 80% までをヒープに使う）
+resources:
+  requests:
+    cpu: 200m
+    memory: 1Gi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+# Prometheus は入れていないので、ServiceMonitor を作らない
+serviceMonitor:
+  enabled: false

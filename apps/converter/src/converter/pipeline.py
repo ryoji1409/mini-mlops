@@ -3,12 +3,15 @@
 1. 未処理のセッションを探す（discover）
 2. 事前チェックを Ray のタスクで並列に実行し、不合格のセッションは隔離する（preflight）
 3. 合格したセッションを Ray Data の read_mcap でまとめて読み、セッション（= ファイル）ごとにまとめて変換する
+   （frames は Parquet のファイル、telemetry は Iceberg の表の置き場に書く。この時点ではコミットしない）
    - 変換・書き込みに失敗したセッションは隔離し、他のセッションは続ける
    - read_mcap 自体が例外で止まった場合は、1 セッションずつ読み直して、読めないセッションだけを隔離する
    - ただし「入力は正常だが処理側の都合で失敗した」もの（メモリ不足でワーカーが落ちた、件数が合わない等）は
      隔離せず failed として報告し、convert コマンドを失敗（終了コード 1）にする。
      隔離すると次回以降スキップされてしまうが、これらはやり直せば成功するはずなので
-4. 結果を集計して返す
+4. driver で、変換できたセッションを Iceberg の表にコミットする（表ごとに 1 回）→ マニフェストを書く
+   コミットが失敗したら、そのセッションは全部 failed（マニフェストを書かないので、次回やり直される）
+5. 結果を集計して返す
 
 Ray クラスタへの接続:
 - RayJob の中では、KubeRay が環境変数 RAY_ADDRESS を設定するので、ray.init() で既存のクラスタにつながる
@@ -17,6 +20,7 @@ Ray クラスタへの接続:
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sys
@@ -28,12 +32,13 @@ import ray
 from mcap.exceptions import McapError
 from ray.data.context import ShuffleStrategy
 
+from converter import lake
 from converter.config import Settings
 from converter.discover import find_pending, log_summary
 from converter.layout import SessionRef
 from converter.preflight import PreflightResult, TopicSchema, check_session
 from converter.records import write_quarantine
-from converter.session import CountMismatchError, convert_session
+from converter.session import CountMismatchError, convert_session, finish_session
 from converter.storage import Location, open_location
 
 log = logging.getLogger(__name__)
@@ -57,6 +62,8 @@ class _ConvertContext:
     raw: Location
     derived: Location
     sessions: dict[str, tuple[SessionRef, dict[str, TopicSchema]]]  # mcap_key → (セッション, スキーマ)
+    # Iceberg のカタログの設定（driver が環境変数から読んだもの。ワーカーの環境変数に頼らない）
+    catalog_props: dict[str, str]
 
     def lookup(self, path: str) -> tuple[SessionRef, dict[str, TopicSchema]]:
         """read_mcap の path 列（ファイルのパス）からセッションを引く。
@@ -69,7 +76,8 @@ class _ConvertContext:
         raise KeyError(f"対応するセッションが見つかりません: {path}")
 
 
-_RESULT_SCHEMA = pa.schema([("session_id", pa.string()), ("status", pa.string()), ("error", pa.string())])
+# output: 変換できたセッションの出力（convert_session の戻り値を JSON にしたもの）。driver がコミットに使う
+_RESULT_SCHEMA = pa.schema([("session_id", pa.string()), ("status", pa.string()), ("error", pa.string()), ("output", pa.string())])
 
 
 def _convert_group(group: pa.Table, ctx: _ConvertContext) -> pa.Table:
@@ -78,8 +86,9 @@ def _convert_group(group: pa.Table, ctx: _ConvertContext) -> pa.Table:
     例外を外に出すとデータセット全体が止まるので、ここで捕まえて隔離し、結果の行として返す。
     """
     ref, schemas = ctx.lookup(group.column("path")[0].as_py())
+    output = None
     try:
-        convert_session(ctx.settings, ctx.raw, ctx.derived, ref, schemas, group)
+        output = json.dumps(convert_session(ctx.settings, ctx.raw, ctx.derived, ref, schemas, group, ctx.catalog_props))
         status, error = "converted", None
     except CountMismatchError as e:
         log.error("%s: %s（隔離せず、失敗として報告します）", ref.session_id, e)
@@ -88,7 +97,7 @@ def _convert_group(group: pa.Table, ctx: _ConvertContext) -> pa.Table:
         log.exception("%s: 変換に失敗しました（隔離します）", ref.session_id)
         write_quarantine(ctx.settings, ctx.raw, ctx.derived, ref, "convert", e)
         status, error = "quarantined", f"convert: {type(e).__name__}: {e}"
-    return pa.table({"session_id": [ref.session_id], "status": [status], "error": [error]}, schema=_RESULT_SCHEMA)
+    return pa.table({"session_id": [ref.session_id], "status": [status], "error": [error], "output": [output]}, schema=_RESULT_SCHEMA)
 
 
 def _run_dataset(ctx: _ConvertContext, refs: list[SessionRef]) -> list[dict[str, Any]]:
@@ -161,10 +170,10 @@ def _retry_one_by_one(ctx: _ConvertContext, refs: list[SessionRef]) -> list[dict
             if _is_data_error(e):
                 log.exception("%s: MCAP が壊れていて読めません（隔離します）", ref.session_id)
                 write_quarantine(ctx.settings, ctx.raw, ctx.derived, ref, "read", e)
-                rows.append({"session_id": ref.session_id, "status": "quarantined", "error": msg})
+                rows.append({"session_id": ref.session_id, "status": "quarantined", "error": msg, "output": None})
             else:
                 log.exception("%s: 読み込みに失敗しました（入力の破損ではないため隔離しません）", ref.session_id)
-                rows.append({"session_id": ref.session_id, "status": "failed", "error": msg})
+                rows.append({"session_id": ref.session_id, "status": "failed", "error": msg, "output": None})
     return rows
 
 
@@ -175,16 +184,21 @@ def _convert_all(ctx: _ConvertContext, refs: list[SessionRef], report: ConvertRe
     except Exception:  # noqa: BLE001
         log.exception("まとめて読む処理が失敗しました。1 セッションずつ読み直します")
         rows = _retry_one_by_one(ctx, refs)
-    _collect(ctx, refs, rows, report)
+    written = _collect(ctx, refs, rows, report)
+    _commit_and_finish(ctx, refs, written, report)
 
 
-def _collect(ctx: _ConvertContext, refs: list[SessionRef], rows: list[dict[str, Any]], report: ConvertReport) -> None:
-    """結果の行を集計する。結果が返ってこなかったセッション（メッセージ 0 件など）も隔離する。"""
+def _collect(ctx: _ConvertContext, refs: list[SessionRef], rows: list[dict[str, Any]], report: ConvertReport) -> dict[str, dict[str, Any]]:
+    """結果の行を集計する。結果が返ってこなかったセッション（メッセージ 0 件など）も隔離する。
+
+    戻り値: 変換できた（まだコミットしていない）セッション → 出力。report.converted にはまだ入れない（コミットの後で入れる）。
+    """
     seen = set()
+    written: dict[str, dict[str, Any]] = {}
     for row in rows:
         seen.add(row["session_id"])
         if row["status"] == "converted":
-            report.converted.append(row["session_id"])
+            written[row["session_id"]] = json.loads(row["output"])
         elif row["status"] == "failed":
             report.failed[row["session_id"]] = row["error"]
         else:
@@ -194,6 +208,33 @@ def _collect(ctx: _ConvertContext, refs: list[SessionRef], rows: list[dict[str, 
             err = RuntimeError("read_mcap がメッセージを 1 件も返しませんでした")
             write_quarantine(ctx.settings, ctx.raw, ctx.derived, ref, "read", err)
             report.quarantined[ref.session_id] = f"read: {err}"
+    return written
+
+
+def _commit_and_finish(ctx: _ConvertContext, refs: list[SessionRef], written: dict[str, dict[str, Any]], report: ConvertReport) -> None:
+    """変換できたセッションを Iceberg の表にコミットし、マニフェストを書く。
+
+    表ごとに 1 回のコミットで「そのセッションの古い行を消す + 今回のファイルを足す」。
+    imu をコミットした後、gnss の前に落ちても、マニフェストが無いので次回に両方作り直される（行は重複しない）。
+    コミットに失敗したら、全セッションを failed にする（マニフェストを書かない → 次回やり直す）。
+    """
+    if not written:
+        return
+    session_ids = sorted(written)
+    catalog = lake.open_catalog(ctx.catalog_props)
+    try:
+        for dataset in lake.TELEMETRY_TABLES:
+            files = [f["path"] for sid in session_ids for f in written[sid]["outputs"].get(dataset, [])]
+            lake.commit_sessions(catalog, dataset, session_ids, files)
+    except Exception as e:  # noqa: BLE001
+        log.exception("Iceberg の表へのコミットに失敗しました（%d セッションを failed にします）", len(session_ids))
+        for sid in session_ids:
+            report.failed[sid] = f"commit: {type(e).__name__}: {e}"
+        return
+    by_id = {r.session_id: r for r in refs}
+    for sid in session_ids:
+        finish_session(ctx.settings, ctx.raw, ctx.derived, by_id[sid], written[sid])
+        report.converted.append(sid)
 
 
 def run_convert(
@@ -221,9 +262,13 @@ def run_convert(
     # ソート方式は普通のタスクだけで動き、使うメモリがデータ量に比例するので、こちらにする
     data_ctx.shuffle_strategy = ShuffleStrategy.SORT_SHUFFLE_PULL_BASED
 
+    # Iceberg の名前空間と表を、無ければ作る（driver で 1 回）
+    catalog_props = lake.catalog_properties()
+    lake.ensure_tables(lake.open_catalog(catalog_props))
+
     passed = _preflight_all(settings, raw, derived, found.pending, report)
     refs = [r for r in found.pending if r.session_id in passed]
     if refs:
-        ctx = _ConvertContext(settings, raw, derived, {r.mcap_key: (r, passed[r.session_id].schemas) for r in refs})
+        ctx = _ConvertContext(settings, raw, derived, {r.mcap_key: (r, passed[r.session_id].schemas) for r in refs}, catalog_props)
         _convert_all(ctx, refs, report)
     return report

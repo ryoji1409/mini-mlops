@@ -150,10 +150,11 @@ from spark_converter.compare import compare  # noqa: E402
 def test_Ray版と行数も中身も一致(spark: SparkSession, raw_dir: Path, ray_derived_dir: Path, tmp_path: Path) -> None:
     run_convert(spark, _uri(raw_dir), _uri(tmp_path))
     diffs = compare(spark, _uri(ray_derived_dir), _uri(tmp_path))
-    # 変換できた 3 セッション × 3 データセット（gnss の無いセッションの gnss は、どちらも 0 行で一致）
-    assert {(d.session_id, d.dataset) for d in diffs} >= {(s, "imu") for s in _metadata(raw_dir)}
+    # 既定は frames だけ（Ray 版の telemetry はフェーズ 7 から Iceberg の表にあり、Parquet には無い）。変換できた 3 セッション
+    converted = set(_metadata(raw_dir))
+    assert {(d.session_id, d.dataset) for d in diffs} == {(s, "frames_front") for s in converted}
     assert all(d.ok for d in diffs), [d for d in diffs if not d.ok]
-    assert all(d.ray_rows > 0 for d in diffs if d.dataset == "imu")
+    assert all(d.ray_rows > 0 for d in diffs)
 
 
 def test_中身が違えば見つかる(spark: SparkSession, raw_dir: Path, ray_derived_dir: Path, tmp_path: Path) -> None:
@@ -161,7 +162,7 @@ def test_中身が違えば見つかる(spark: SparkSession, raw_dir: Path, ray_
 
     run_convert(spark, _uri(raw_dir), _uri(tmp_path))
     out = HadoopStore(spark, _uri(tmp_path))
-    rel = out.list_files("telemetry/imu", suffix=".parquet")[0]
+    rel = out.list_files("frames/front", suffix=".parquet")[0]
     target = tmp_path / rel
     table = pq.ParquetFile(target).read()
     pq.write_table(table.slice(0, table.num_rows - 1), target)  # 1 行落とす
@@ -170,7 +171,7 @@ def test_中身が違えば見つかる(spark: SparkSession, raw_dir: Path, ray_
     session = rel.split("session=")[1].split("/")[0]
 
     bad = [d for d in compare(spark, _uri(ray_derived_dir), _uri(tmp_path)) if not d.ok]
-    assert [(d.session_id, d.dataset) for d in bad] == [(session, "imu")]
+    assert [(d.session_id, d.dataset) for d in bad] == [(session, "frames_front")]
     assert bad[0].spark_rows == bad[0].ray_rows - 1
 
 

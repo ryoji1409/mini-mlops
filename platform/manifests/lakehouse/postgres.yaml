@@ -1,0 +1,94 @@
+# Apache Polaris（Iceberg の REST カタログ）が自分のデータ（カタログ・表の一覧・権限）を置く PostgreSQL。
+# Polaris が使える DB は PostgreSQL（推奨）と CockroachDB だけ（MySQL / MariaDB は未対応）。
+# 1 台だけの StatefulSet + Longhorn の PVC。パスワードは Secret polaris-db（docs/setup/07-iceberg.md 手順 1。コミットしない）。
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: lakehouse
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: mini-mlops
+spec:
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: lakehouse
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: mini-mlops
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+        app.kubernetes.io/part-of: mini-mlops
+    spec:
+      securityContext:
+        fsGroup: 999  # 公式イメージの postgres ユーザー
+      containers:
+        - name: postgres
+          image: postgres:17.11-bookworm
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: polaris
+            - name: POSTGRES_USER
+              valueFrom: { secretKeyRef: { name: polaris-db, key: username } }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: polaris-db, key: password } }
+            # PVC の直下には lost+found があり、そのままでは初期化できないので、1 段下をデータの置き場にする
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d polaris"]
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+      volumes:
+        - name: init
+          configMap:
+            name: postgres-init
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: longhorn
+        resources:
+          requests:
+            storage: 2Gi
+---
+# 初回起動時（データが空のとき）だけ実行される SQL。
+# Polaris の表は polaris_schema の中に作る（Polaris の設定 currentSchema と同じ名前）。
+# スキーマが無いと、Polaris の初期化（bootstrap）が「no schema has been selected to create in」で失敗する
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: lakehouse
+data:
+  01-schema.sql: |
+    CREATE SCHEMA IF NOT EXISTS polaris_schema;

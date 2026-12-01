@@ -7,13 +7,14 @@
 
 | テンプレート | 内容 | フェーズ |
 |---|---|---|
-| `mcap-convert` | raw の MCAP を Ray Data で derived に変換し、DuckDB で検証する。RayJob は Kueue のキュー経由で動く | 2（3 で Kueue 経由に） |
+| `mcap-convert` | raw の MCAP を Ray Data で derived に変換し（telemetry はフェーズ 7 から Iceberg の表）、行数を検証する。RayJob は Kueue のキュー経由で動く | 2（3 で Kueue 経由に、7 で Iceberg に） |
 | `mcap-convert-spark` | 同じ変換を Spark（SparkApplication）で行い、`s3a://derived/spark` に書いて Ray 版の出力と照合する（比較用） | 2b |
 | `train-scene-classifier` | データセットを作り（curated）、シーン分類を分散学習し（TrainJob か RayJob）、閾値を超えたら MLflow に登録する | 4 |
 | `build-video-index` | 動画入り MCAP の GOP 索引（summary だけを Range GET）と、セグメントのタグ付け | 5 |
 | `select-and-curate` | 選別の SQL でセグメントを選び、サンプル一覧（manifest）とシャードを curated に作る | 5 |
 | `embed-video` | 索引のキーフレームを SigLIP で埋め込み、s3://vectors/ の LanceDB の表に入れる（重みは MLflow のモデルレジストリから） | 6 |
 | `video-index-and-embed` | `build-video-index` の手順に続けて `embed-video` の手順を動かす（どちらも templateRef で呼ぶ） | 6 |
+| `iceberg-maintenance` | Iceberg の表（telemetry.imu / gnss）の保守を Trino の SQL で行う（小さなファイルをまとめる・古いスナップショットと孤立ファイルを消す） | 7 |
 
 ### train-scene-classifier の流れ
 
@@ -85,6 +86,23 @@ video-index-and-embed:  [build-video-index の main: build-index ──▶ tag] 
 - 処理のログは Job 側（`kubectl -n mlops logs job/<ワークフロー名>-embed`）。`argo logs` には Job の終わりを待つ記録しか出ない
 - 手順は [docs/setup/06-embedding-search.md](../docs/setup/06-embedding-search.md)
 
+### iceberg-maintenance の流れ（フェーズ 7）
+
+Trino のイメージの CLI で、Trino（`trino.lakehouse.svc:8080`）に SQL を投げます。表ごとに、保守の前後のスナップショット数・ファイル数を出します。
+
+```
+imu: 前の数 → optimize（ファイルをまとめる）→ expire_snapshots（古い版を消す）→ remove_orphan_files（どこからも参照されないファイルを消す）→ 後の数
+gnss: 同じ
+```
+
+| パラメータ | 既定 | 意味 |
+|---|---|---|
+| `retention` | `7d` | これより新しいスナップショット・ファイルは消さない。動作確認では `0s`（Trino の下限もセッションの設定で同じ値に下げる） |
+| `trino-image` | `trinodb/trino:484` | Trino のサーバーと同じ版 |
+
+- 変換（`mcap-convert`）と同時に動かすとコミットが衝突することがある。変換器は自動でやり直す。optimize が失敗したら流し直す
+- 手で submit する（定期実行はしない）。手順は [docs/setup/07-iceberg.md](../docs/setup/07-iceberg.md) 手順 10
+
 ### mcap-convert-spark の流れ（Ray Data 版との比較）
 
 ```
@@ -95,7 +113,7 @@ convert（SparkApplication を作って待つ）──▶ compare（同じイメ
 
 | パラメータ | 既定 | 意味 |
 |---|---|---|
-| `spark-converter-image` | `ghcr.io/OWNER/mini-mlops-spark-converter:0.1.1` | 登録するときに OWNER を置き換える |
+| `spark-converter-image` | `ghcr.io/OWNER/mini-mlops-spark-converter:0.1.2` | 登録するときに OWNER を置き換える |
 | `force` | `false` | `true` なら変換済み・隔離済みのセッションも作り直す |
 | `compare` | `true` | `false` なら照合しない |
 | `priority` | `low` | Kueue の優先度 |
@@ -105,6 +123,7 @@ convert（SparkApplication を作って待つ）──▶ compare（同じイメ
 - 未処理が 0 件でも SparkApplication は立ち上がる（判定を driver の中で行うため。Ray 版は discover ステップで判定してスキップ）
 - 処理のログは driver の Pod（`kubectl -n mlops logs <SparkApplication の名前>-driver`）。SparkApplication は終わってから 1 時間で消える
 - 手順は [docs/setup/02b-spark-convert.md](../docs/setup/02b-spark-convert.md)、比較は [docs/ray-vs-spark.md](../docs/ray-vs-spark.md)
+- 照合は frames だけ（0.1.2 から）。Ray 版の telemetry はフェーズ 7 から Iceberg の表にあり、`s3a://derived/telemetry` の Parquet は更新されないため
 
 ### mcap-convert の流れ
 
@@ -112,12 +131,16 @@ convert（SparkApplication を作って待つ）──▶ compare（同じイメ
 discover ──(未処理 > 0)──▶ convert（RayJob を作って待つ）──▶ validate
    │                          │                                  │
    │ converter discover       │ suspend: true で作る → Kueue が    │ converter validate
-   │ 未処理の件数を出力        │ 受け入れたら Ray head 1 + worker 2 │ DuckDB で行数照合
+   │ 未処理の件数を出力        │ 受け入れたら Ray head 1 + worker 2 │ frames は DuckDB、telemetry は Iceberg の表で行数照合
    │                          │ entrypoint: converter convert     │
    └─(未処理 = 0)── convert をスキップ ───────────────────────────▶┘
 ```
 
 3 つのステップとも `--device-id` で対象のデバイスを絞れます（空なら全デバイス）。
+
+フェーズ 7 から、Ray head（driver）と validate のコンテナは ConfigMap `pipeline-iceberg` と Secret `pipeline-iceberg-credentials` も読みます
+（Iceberg のカタログ = Polaris の接続先と資格情報。[docs/setup/07-iceberg.md](../docs/setup/07-iceberg.md) 手順 5）。
+worker は、driver が読んだカタログの設定をタスクの引数で受け取り、S3 には今までどおり `pipeline-s3-credentials` のキーで書きます。
 
 | パラメータ | 既定 | 意味 |
 |---|---|---|

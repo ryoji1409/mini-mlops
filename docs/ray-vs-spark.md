@@ -38,6 +38,8 @@ Spark は EMR / Glue などのマネージドサービスと、Kubernetes の上
 手元（Mac、Docker、local モード）: テスト用の 3 セッション（3〜4 秒）の変換が、JVM の起動込みで約 13 秒。
 同じ入力で Ray 版と照合して、8 組すべて一致。
 
+（フェーズ 7 から Ray 版の telemetry は Iceberg の表になったので、spark-converter 0.1.2 以降の照合は frames だけ。下のクラスタの値はその前の 0.1.1 のもの）
+
 クラスタ（手順書 02b の手順 8 で記録。116 セッション。2026-11-29、Spark 版は 0.1.1・Ray 版は force=true で全セッションを作り直し）:
 
 | 項目 | Ray Data 版 | Spark 版 |

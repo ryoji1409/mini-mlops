@@ -37,8 +37,11 @@ def generated(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture()
-def lake(tmp_path: Path, generated: Path) -> tuple[Path, Path]:
-    """テストごとの raw / derived。raw には正常 2 本 + 壊れた 1 本を置く。"""
+def lake(tmp_path: Path, generated: Path, iceberg_env: Path) -> tuple[Path, Path]:
+    """テストごとの raw / derived。raw には正常 2 本 + 壊れた 1 本を置く。
+
+    telemetry の書き先（Iceberg のカタログ）も、テストごとの SQLite にする（iceberg_env）。
+    """
     raw = tmp_path / "raw"
     derived = tmp_path / "derived"
     shutil.copytree(generated, raw)
@@ -46,6 +49,21 @@ def lake(tmp_path: Path, generated: Path) -> tuple[Path, Path]:
     first = next(p.parent for p in sorted(raw.rglob("metadata.json")))
     subprocess.run([sys.executable, "-I", str(BROKEN_SCRIPT), str(first), str(raw)], check=True)
     return raw, derived
+
+
+@pytest.fixture()
+def iceberg_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Iceberg のカタログを SQLite（SqlCatalog）にする。表のファイルは tmp_path/warehouse の下にできる。
+
+    クラスタでは同じ環境変数で REST（Polaris）を指す。コードは同じ。
+    Ray のワーカー（別プロセス）にも環境変数が伝わるよう、os.environ に入れる（monkeypatch がテスト後に戻す）。
+    """
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir()
+    monkeypatch.setenv("PYICEBERG_CATALOG__MINI_MLOPS__TYPE", "sql")
+    monkeypatch.setenv("PYICEBERG_CATALOG__MINI_MLOPS__URI", f"sqlite:///{tmp_path}/catalog.db")
+    monkeypatch.setenv("PYICEBERG_CATALOG__MINI_MLOPS__WAREHOUSE", f"file://{warehouse}")
+    return warehouse
 
 
 @pytest.fixture(scope="session", autouse=True)

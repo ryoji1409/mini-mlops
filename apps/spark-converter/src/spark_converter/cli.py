@@ -1,7 +1,7 @@
 """コマンドラインの入口（spark-submit から起動する）。
 
     spark-converter convert --raw URI --out URI [--force] [--device-id ID ...] [--summary-file PATH] [--image NAME]
-    spark-converter compare --ray URI --spark URI [--session-id ID ...] [--fail-on-diff]
+    spark-converter compare --ray URI --spark URI [--session-id ID ...] [--dataset NAME ...] [--fail-on-diff]
 
 クラスタでは SparkApplication の mainApplicationFile（/opt/spark-converter/main.py）として spark-submit で動く。
 SparkSession は getOrCreate() で受け取るだけで、設定（S3 の接続先・認証・executor の数など）はコードに書かない。
@@ -41,6 +41,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--ray", required=True, help="Ray 版の出力（例 s3a://derived）")
     p.add_argument("--spark", required=True, help="Spark 版の出力（例 s3a://derived/spark）")
     p.add_argument("--session-id", action="append", help="照合するセッション（複数可）。省略すると全部")
+    p.add_argument("--dataset", action="append", help="照合するデータセット（imu / gnss / frames_front、複数可）。省略すると frames_front だけ")
     p.add_argument("--fail-on-diff", type=_bool, nargs="?", const=True, default=False, help="違いがあれば終了コード 1")
     return parser
 
@@ -64,9 +65,10 @@ def _cmd_convert(args: argparse.Namespace) -> int:
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
-    from spark_converter.compare import compare, format_diffs
+    from spark_converter.compare import DEFAULT_DATASETS, compare, format_diffs
 
-    diffs = compare(_spark(), args.ray, args.spark, set(args.session_id or []) or None)
+    datasets = set(args.dataset) if args.dataset else DEFAULT_DATASETS
+    diffs = compare(_spark(), args.ray, args.spark, set(args.session_id or []) or None, datasets)
     print(format_diffs(diffs))
     return 1 if args.fail_on_diff and any(not d.ok for d in diffs) else 0
 

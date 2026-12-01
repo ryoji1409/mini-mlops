@@ -1,0 +1,38 @@
+# Apache Polaris の初期化（realm POLARIS と root の資格情報を DB に作る）。最初に 1 回だけ流す（docs/setup/07-iceberg.md 手順 3）。
+# Polaris の Helm chart には初期化の仕組みが無いので、公式の管理ツール（polaris-admin-tool）を Job で動かす。
+# 2 回目以降に流しても、初期化済みの realm は飛ばされる。
+# root の資格情報は Secret polaris-root の credential（形式 POLARIS,root,<secret>）。DB の接続先は Secret polaris-db。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: polaris-bootstrap
+  namespace: lakehouse
+  labels:
+    app.kubernetes.io/part-of: mini-mlops
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: mini-mlops
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: bootstrap
+          image: apache/polaris-admin-tool:1.9.0
+          args: ["bootstrap", "--realm", "POLARIS", "--credential", "$(ROOT_CREDENTIAL)"]
+          env:
+            - name: POLARIS_PERSISTENCE_TYPE
+              value: relational-jdbc
+            - name: QUARKUS_DATASOURCE_USERNAME
+              valueFrom: { secretKeyRef: { name: polaris-db, key: username } }
+            - name: QUARKUS_DATASOURCE_PASSWORD
+              valueFrom: { secretKeyRef: { name: polaris-db, key: password } }
+            - name: QUARKUS_DATASOURCE_JDBC_URL
+              valueFrom: { secretKeyRef: { name: polaris-db, key: jdbcUrl } }
+            - name: ROOT_CREDENTIAL
+              valueFrom: { secretKeyRef: { name: polaris-root, key: credential } }
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits: { cpu: "1", memory: 512Mi }

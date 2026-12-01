@@ -1,0 +1,7 @@
+# Iceberg の表を扱う部品（PostgreSQL・Apache Polaris・Trino）の Namespace。フェーズ 7 で導入。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lakehouse
+  labels:
+    app.kubernetes.io/part-of: mini-mlops

@@ -14,6 +14,10 @@ repositories:
     url: https://ray-project.github.io/kuberay-helm/
   - name: spark-operator
     url: https://kubeflow.github.io/spark-operator
+  - name: polaris
+    url: https://downloads.apache.org/polaris/helm-chart
+  - name: trino
+    url: https://trinodb.github.io/charts
 
 releases:
   # 分散ブロックストレージ。default StorageClass `longhorn` を作る。フェーズ 0 で導入。
@@ -99,3 +103,26 @@ releases:
     timeout: 600
     values:
       - values/spark-operator.yaml
+
+  # Iceberg の REST カタログ（どの表が S3 のどこにあるかを管理する）。フェーズ 7 で導入（docs/setup/07-iceberg.md）。
+  # 先に kubectl apply -k platform/manifests/lakehouse（Namespace と PostgreSQL）、Secret、初期化の Job が要る（手順 1〜3）
+  - name: polaris
+    namespace: lakehouse
+    chart: polaris/polaris
+    version: 1.9.0
+    wait: true
+    timeout: 600
+    values:
+      - values/polaris.yaml
+
+  # SQL のクエリエンジン。Polaris の表を読む・保守する。フェーズ 7 で導入。カタログの接続先が Polaris なので、その後に入れる
+  - name: trino
+    namespace: lakehouse
+    chart: trino/trino
+    version: 1.45.0
+    needs:
+      - lakehouse/polaris
+    wait: true
+    timeout: 600
+    values:
+      - values/trino.yaml

@@ -30,7 +30,7 @@ spec:
         # タグ = apps/converter/pyproject.toml の version（= マニフェストに記録される変換器のバージョン）。
         # version を上げたらここも上げる（変換器のテストで一致を確かめている）。
         # OWNER は登録するときに GitHub のユーザー名に置き換える（docs/setup/02-pipeline.md）
-        value: ghcr.io/OWNER/mini-mlops-converter:0.2.1
+        value: ghcr.io/OWNER/mini-mlops-converter:0.3.0
       - name: force
         value: "false"
         enum: ["false", "true"]
@@ -196,6 +196,9 @@ spec:
                         envFrom:
                           - configMapRef: { name: pipeline-s3 }
                           - secretRef: { name: pipeline-s3-credentials }
+                          # Iceberg のカタログ（Polaris）の接続先と資格情報（フェーズ 7。driver = head で使う）
+                          - configMapRef: { name: pipeline-iceberg }
+                          - secretRef: { name: pipeline-iceberg-credentials }
                         # Ray 2.59 の head は、Dashboard の子プロセスなどだけで約 2.3GB 使う
                         resources:
                           requests: { cpu: 500m, memory: 2560Mi }
@@ -250,6 +253,9 @@ spec:
         envFrom:
           - configMapRef: { name: pipeline-s3 }
           - secretRef: { name: pipeline-s3-credentials }
+          # telemetry の行数は Iceberg の表で数える（フェーズ 7）
+          - configMapRef: { name: pipeline-iceberg }
+          - secretRef: { name: pipeline-iceberg-credentials }
         resources:
           requests: { cpu: 100m, memory: 256Mi }
           limits: { cpu: "1", memory: 512Mi }

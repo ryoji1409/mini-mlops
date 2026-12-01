@@ -11,6 +11,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from converter import lake as iceberg
 from converter.cli import main
 from converter.config import S3Settings, Settings
 from converter.pipeline import run_convert
@@ -35,13 +36,29 @@ def _metadata(raw: Path) -> dict[str, dict]:
     return {m["session_id"]: m for m in (json.loads(p.read_text()) for p in raw.rglob("metadata.json"))}
 
 
-def _output_hashes(derived: Path) -> dict[str, str]:
-    """全マニフェストに記録された出力ファイルの sha256（パス → sha256）。"""
+def _output_hashes(derived: Path) -> dict[tuple[str, str, int], str]:
+    """全マニフェストに記録された出力ファイルの sha256（(セッション, データセット, 何番目) → sha256）。
+
+    telemetry（Iceberg の表のファイル）は作り直すたびにファイル名（UUID）が変わるので、パスではなく順番で比べる。
+    """
     hashes = {}
     for p in (derived / "_manifests").glob("*.json"):
-        for ds in json.loads(p.read_text())["outputs"].values():
-            hashes.update({f["path"]: f["sha256"] for f in ds["files"]})
+        for name, ds in json.loads(p.read_text())["outputs"].items():
+            hashes.update({(p.stem, name, i): f["sha256"] for i, f in enumerate(ds["files"])})
     return hashes
+
+
+def _table_counts(dataset: str) -> dict[str, int]:
+    """Iceberg の表の session_id ごとの行数。"""
+    return iceberg.count_by_session(iceberg.open_catalog(), dataset, None)
+
+
+def _snapshot_count(dataset: str) -> int:
+    return len(iceberg.open_catalog().load_table(iceberg.TELEMETRY_TABLES[dataset]).snapshots())
+
+
+def _expected(meta: dict, session: str, topic: str) -> int:
+    return next(t["message_count"] for t in meta[session]["topics"] if t["topic"] == topic)
 
 
 def test_convert_quarantine_validate_and_rerun(lake: tuple[Path, Path]) -> None:
@@ -58,6 +75,10 @@ def test_convert_quarantine_validate_and_rerun(lake: tuple[Path, Path]) -> None:
     q = json.loads((derived / "_quarantine" / f"{BROKEN_ID}.json").read_text())
     assert q["stage"] == "preflight" and q["input"]["sha256"] == meta[BROKEN_ID]["file"]["sha256"]
 
+    # Iceberg の表の行数 = metadata.json の message_count。隔離したセッションの行は無い
+    assert _table_counts("imu") == {d: _expected(meta, d, "/imu") for d in good}
+    assert _table_counts("gnss") == {d: _expected(meta, d, "/gnss") for d in good}
+
     # マニフェストの行数 = metadata.json の message_count
     for d in good:
         m = json.loads((derived / "_manifests" / f"{d}.json").read_text())
@@ -65,6 +86,9 @@ def test_convert_quarantine_validate_and_rerun(lake: tuple[Path, Path]) -> None:
         assert m["topic_row_counts"] == expected
         assert m["converter"]["version"] == "0.1.0"
         assert m["input"]["sha256"] == meta[d]["file"]["sha256"]
+        assert m["outputs"]["imu"]["table"] == "telemetry.imu"
+    # telemetry は古い置き場（derived/telemetry/ の Parquet）には書かない
+    assert not (derived / "telemetry").exists()
 
     # 検証: 隔離があっても既定では成功、--fail-on-quarantine なら失敗
     summary = derived.parent / "summary.json"
@@ -74,20 +98,28 @@ def test_convert_quarantine_validate_and_rerun(lake: tuple[Path, Path]) -> None:
     }
     assert run_validate(s, fail_on_quarantine=True) == 1
 
-    # 2 回目: すべてスキップ
+    # 2 回目: すべてスキップ。表へのコミットもしない（スナップショットが増えない）
     hashes = _output_hashes(derived)
+    snapshots = _snapshot_count("imu")
     report2 = run_convert(s)
     assert report2.converted == [] and report2.quarantined == {}
     assert report2.skipped == {good[0]: "converted", good[1]: "converted", BROKEN_ID: "quarantined"}
+    assert _snapshot_count("imu") == snapshots
 
-    # --force: 作り直しても出力はバイト単位で同じ（決まったファイル名・決まった並び）
+    # --force: 作り直しても出力はバイト単位で同じ（決まった並び）。表の行は入れ替わるだけで増えない
+    counts = _table_counts("imu")
     report3 = run_convert(s, force=True, session_ids={good[0]})
     assert report3.converted == [good[0]]
     assert _output_hashes(derived) == hashes
+    assert _table_counts("imu") == counts
+    assert run_validate(s) == 0
 
 
 def test_half_written_state_is_recovered(lake: tuple[Path, Path]) -> None:
-    """マニフェストが無く残骸だけあるセッション（途中で落ちた想定）は、残骸を消して作り直す。"""
+    """マニフェストが無く残骸だけあるセッション（途中で落ちた想定）は、残骸を消して作り直す。
+
+    表へのコミットは済んだがマニフェストを書く前に落ちた状態でもある → 作り直しても表の行は重複しない。
+    """
     raw, derived = lake
     s = _settings(raw, derived)
     run_convert(s)
@@ -100,23 +132,80 @@ def test_half_written_state_is_recovered(lake: tuple[Path, Path]) -> None:
     junk.write_bytes(b"garbage")
     assert run_validate(s) == 1  # 残骸（マニフェストの無い Parquet）があるので NG
 
+    counts = {name: _table_counts(name) for name in iceberg.TELEMETRY_TABLES}
     report = run_convert(s)
     assert report.converted == [session]
     assert not junk.exists()
     assert _output_hashes(derived) == hashes
+    assert {name: _table_counts(name) for name in iceberg.TELEMETRY_TABLES} == counts
+    assert run_validate(s) == 0
+
+
+def _without_topic(data: bytes, topic: str) -> bytes:
+    """MCAP から 1 つのトピックを抜いて書き直す（スキーマ・チャンネル・メッセージをそのまま写す）。"""
+    import io
+
+    from mcap.reader import make_reader
+    from mcap.writer import Writer
+
+    buf = io.BytesIO()
+    writer = Writer(buf)
+    writer.start()
+    schema_ids: dict[int, int] = {}
+    channel_ids: dict[int, int] = {}
+    for schema, channel, message in make_reader(io.BytesIO(data)).iter_messages():
+        if channel.topic == topic:
+            continue
+        if schema.id not in schema_ids:
+            schema_ids[schema.id] = writer.register_schema(schema.name, schema.encoding, schema.data)
+        if channel.id not in channel_ids:
+            channel_ids[channel.id] = writer.register_channel(channel.topic, channel.message_encoding, schema_ids[schema.id])
+        writer.add_message(channel_ids[channel.id], message.log_time, message.data, message.publish_time, message.sequence)
+    writer.finish()
+    return buf.getvalue()
+
+
+def test_missing_gnss_session_clears_old_rows(lake: tuple[Path, Path]) -> None:
+    """変換し直したら /gnss が無くなっていたセッションは、gnss の表から古い行が消える（imu は入れ替わる）。"""
+    import hashlib
+
+    raw, derived = lake
+    s = _settings(raw, derived)
+    run_convert(s)
+    meta_path = sorted(p for p in raw.rglob("metadata.json") if BROKEN_ID not in str(p))[0]
+    meta = json.loads(meta_path.read_text())
+    session = meta["session_id"]
+    assert session in _table_counts("gnss")
+
+    # 同じセッションの MCAP を、/gnss を抜いたものに差し替える（入力の sha256 が変わる → 次の実行で作り直し）
+    mcap = meta_path.parent / meta["file"]["name"]
+    data = _without_topic(mcap.read_bytes(), "/gnss")
+    mcap.write_bytes(data)
+    meta["topics"] = [t for t in meta["topics"] if t["topic"] != "/gnss"]
+    meta["file"].update(size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    meta_path.write_text(json.dumps(meta))
+
+    report = run_convert(s)
+    assert report.converted == [session]
+    assert session not in _table_counts("gnss")
+    assert _table_counts("imu")[session] == _expected({session: meta}, session, "/imu")
+    m = json.loads((derived / "_manifests" / f"{session}.json").read_text())
+    assert m["outputs"]["gnss"]["rows"] == 0 and m["outputs"]["gnss"]["files"] == []
     assert run_validate(s) == 0
 
 
 def test_parquet_columns(lake: tuple[Path, Path]) -> None:
     raw, derived = lake
     run_convert(_settings(raw, derived))
-    imu = pq.read_table(next((derived / "telemetry" / "imu").rglob("*.parquet")), partitioning=None)
+    catalog = iceberg.open_catalog()
+    imu = catalog.load_table("telemetry.imu").scan().to_arrow()
     assert {"device_id", "session_id", "timestamp", "log_time_ns", "orientation_w", "linear_acceleration_z"} <= set(imu.column_names)
-    assert imu.schema.field("timestamp").type == pa.timestamp("ns", tz="UTC")
+    # Iceberg（v2）の時刻はマイクロ秒。ナノ秒の値は log_time_ns に残る
+    assert imu.schema.field("timestamp").type == pa.timestamp("us", tz="UTC")
     # 静止していても重力で z 方向に約 9.8 m/s^2 かかる
     assert 9.0 < sum(imu.column("linear_acceleration_z").to_pylist()) / imu.num_rows < 10.6
 
-    gnss = pq.read_table(next((derived / "telemetry" / "gnss").rglob("*.parquet")), partitioning=None)
+    gnss = catalog.load_table("telemetry.gnss").scan().to_arrow()
     assert 34.0 < gnss.column("latitude")[0].as_py() < 36.0
 
     frames_file = next((derived / "frames" / "front").rglob("*.parquet"))
@@ -205,7 +294,7 @@ def test_存在しないデバイスを指定したら失敗する(lake: tuple[P
         run_convert(_settings(raw, derived), device_ids={"dev-999"})
 
 
-def test_count_mismatch_is_not_written(lake: tuple[Path, Path]) -> None:
+def test_count_mismatch_is_not_written(lake: tuple[Path, Path], iceberg_env: Path) -> None:
     """行が重複したメッセージを渡されたら、何も書かずに CountMismatchError（隔離もしない）。"""
     import pyarrow as pa
     import pytest
@@ -226,8 +315,9 @@ def test_count_mismatch_is_not_written(lake: tuple[Path, Path]) -> None:
     )
     duplicated = pa.concat_tables([msgs, msgs.slice(0, 10)])
     with pytest.raises(CountMismatchError):
-        convert_session(s, raw_loc, derived_loc, ref, schemas, duplicated)
+        convert_session(s, raw_loc, derived_loc, ref, schemas, duplicated, iceberg.catalog_properties())
     assert not any(derived.rglob("*.parquet")) and not any(derived.rglob("*.json"))
+    assert not any(iceberg_env.rglob("*.parquet"))  # 表の置き場にも何も書かない
 
 
 def test_ワークフローのイメージタグが変換器のバージョンと一致する() -> None:

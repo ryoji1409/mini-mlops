@@ -1,6 +1,6 @@
 [project]
 name = "converter"
-version = "0.2.1"
+version = "0.3.0"
 description = "raw ゾーンの MCAP を Ray Data で読み、derived ゾーンに Parquet（テレメトリ・フレームシャード）と系譜マニフェストを書く。"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -13,6 +13,8 @@ dependencies = [
     "pillow==13.0.0",
     "protobuf==6.33.6",
     "pyarrow==23.0.1",
+    # Iceberg の表への書き込み（フェーズ 7）。カタログの設定は環境変数 PYICEBERG_CATALOG__MINI_MLOPS__* で渡す
+    "pyiceberg[pyarrow]==0.12.0",
     "ray[data]==2.59.1",
 ]
 
@@ -26,6 +28,8 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    # テストでは Iceberg のカタログを SQLite で代用する（SqlCatalog。SQLAlchemy が入る）
+    "pyiceberg[sql-sqlite]==0.12.0",
     "pytest==9.2.0",
 ]
 
@@ -33,10 +37,24 @@ dev = [
 # 直接は使わないが、Ray イメージに入っている版と揃えたい間接依存を固定する。
 # （ここを外すと uv が新しい版を選び、イメージ作成時に入れ替わってしまう）
 constraint-dependencies = [
+    # pyiceberg の依存のうち、Ray イメージにすでに入っているもの（フェーズ 7 で追加）
+    "annotated-types==0.7.0",
+    "cachetools==5.5.2",
+    "click==8.3.2",
     "fsspec==2023.12.1",
     "lz4==4.4.5",
+    "markdown-it-py==2.2.0",
+    "mdurl==0.1.2",
+    "mmh3==5.2.1",
     "numpy==2.2.6",
     "pandas==2.3.3",
+    "pydantic==2.12.3",
+    "pydantic-core==2.41.4",
+    "pyparsing==3.3.2",
+    "requests==2.33.1",
+    "rich==13.7.1",
+    "typing-extensions==4.16.0",
+    "typing-inspection==0.4.2",
     "zstandard==0.23.0",
 ]
 

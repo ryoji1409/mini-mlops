@@ -68,8 +68,14 @@ def build_manifest(
     outputs: dict[str, list[WrittenFile]],
     topic_counts: dict[str, int],
     ignored_topics: dict[str, int],
+    tables: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """1 セッション分のマニフェスト（系譜情報）を作る。"""
+    """1 セッション分のマニフェスト（系譜情報）を作る。
+
+    tables: データセット名 → Iceberg の表の名前（telemetry）。そのデータセットの欄に "table" として記録する
+    （ファイルのパスは、そのとき表に足したファイル。表の最新の中身は Iceberg 側で見る）。
+    """
+    tables = tables or {}
     return {
         "schema_version": SCHEMA_VERSION,
         "status": "converted",
@@ -81,7 +87,11 @@ def build_manifest(
         "input": _input_info(raw, ref),
         # データセットごとの出力ファイル（パス・行数・サイズ・sha256）
         "outputs": {
-            name: {"rows": sum(f.rows for f in files), "files": [asdict(f) for f in files]}
+            name: {
+                **({"table": tables[name]} if name in tables else {}),
+                "rows": sum(f.rows for f in files),
+                "files": [asdict(f) for f in files],
+            }
             for name, files in outputs.items()
         },
         # トピックごとの行数（= 変換したメッセージ数）。metadata.json の message_count と一致するはず

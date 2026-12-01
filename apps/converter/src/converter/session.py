@@ -1,14 +1,18 @@
-"""1 セッション分の変換（デコード → テーブル作成 → 書き込み → マニフェスト）。
+"""1 セッション分の変換（デコード → テーブル作成 → 書き込み）と、その後の仕上げ（マニフェスト）。
 
-書き込みの順番（途中で落ちても「中途半端な状態」を完了扱いにしないため）:
+1 セッションの変換（convert_session、Ray のタスクの中）:
 1. トピックごとの件数が metadata.json と一致するか確かめてから、
    メッセージをデコードして、全データセットのテーブルをメモリ上に作る
    （ここで失敗した場合は、まだストレージに何も触っていない）
 2. マニフェストを消す        … ここから先で落ちると「マニフェスト無し = 未処理」になり、次回やり直される
-3. 新しい出力を書く          … ファイル名は決まっている（part-00000 …）ので、前回の同名ファイルは上書きされる
-4. 今回書かなかった古いファイルを消す（前回の残骸・シャード数が減った分など）
-5. 最後にマニフェストを書く  … これで完了
-6. 隔離記録があれば消す（以前失敗したが、今回は成功した場合）
+3. frames を書く             … ファイル名は決まっている（part-00000 …）ので、前回の同名ファイルは上書きされる
+4. frames の、今回書かなかった古いファイルを消す（前回の残骸・シャード数が減った分など）
+5. telemetry（imu / gnss）を Iceberg の表の置き場に書く … コミットはしない（表からはまだ見えない）
+
+driver での仕上げ（pipeline 側。全セッションの変換が終わってから）:
+6. Iceberg の表にコミットする（表ごとに 1 回。そのセッションの古い行を消して、今回のファイルを足す）
+7. マニフェストを書く（finish_session）… これで完了
+8. 隔離記録があれば消す（以前失敗したが、今回は成功した場合）
 
 「先に全部消してから書く」にしないのは、pyarrow の S3 実装が、ファイルを消して空になった
 ディレクトリに 0 バイトの「ディレクトリの印」（キーが / で終わるオブジェクト）を作るため。
@@ -19,6 +23,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from dataclasses import asdict
 from typing import Any
 
 import pyarrow as pa
@@ -26,6 +31,7 @@ import pyarrow.compute as pc
 
 from converter.config import Settings
 from converter.decode import message_class
+from converter import lake
 from converter.layout import DATASETS, SessionRef, manifest_key, output_dir, quarantine_key
 from converter.preflight import TopicSchema
 from converter.records import WrittenFile, build_manifest
@@ -82,8 +88,14 @@ def count_topics(messages: pa.Table) -> dict[str, int]:
 
 
 def _delete_stale(derived: Location, ref: SessionRef, keep_uris: set[str]) -> None:
-    """このセッションの出力ディレクトリにある、今回書いたもの以外のファイルを消す。"""
+    """このセッションの frames の出力ディレクトリにある、今回書いたもの以外のファイルを消す。
+
+    telemetry は Iceberg の表なので対象外（古いファイルは表から外れ、保守の remove_orphan_files で消える）。
+    フェーズ 7 より前の telemetry の Parquet（derived/telemetry/）にも触らない（消すのは手順書でユーザーが確認してから）。
+    """
     for spec in DATASETS.values():
+        if spec.name in lake.TELEMETRY_TABLES:
+            continue
         for rel in list_files(derived, output_dir(spec, ref)):
             if derived.uri_of(rel) not in keep_uris:
                 derived.fs.delete_file(derived.path(rel))
@@ -97,37 +109,51 @@ def convert_session(
     ref: SessionRef,
     schemas: dict[str, TopicSchema],
     messages: pa.Table,
+    catalog_props: dict[str, str],
 ) -> dict[str, Any]:
-    """1 セッションを変換して derived に書き、マニフェストを返す。失敗したら例外を投げる（呼び出し側で隔離する）。"""
-    # 1. 件数を確かめてから、メモリ上でテーブルを作る
+    """1 セッションを変換して書く（Iceberg へのコミットとマニフェストは、driver が後で行う）。
+
+    戻り値（JSON にできる dict。Ray の結果の行に入れて driver に返す）:
+        outputs      … データセット名 → 書いたファイル（WrittenFile を dict にしたもの）の一覧
+        topic_counts … トピックごとのメッセージ数
+        ignored      … 変換しなかったトピックのメッセージ数
+    失敗したら例外を投げる（呼び出し側で隔離する）。
+    """
+    # 1. 件数を確かめてから、メモリ上でテーブルを作る（telemetry は Iceberg に入れる形にする。時刻の端数もここで検出）
     topic_counts = count_topics(messages)
     if topic_counts != ref.expected():
         raise CountMismatchError(f"受け取ったメッセージ数が metadata.json と違います（実際 {topic_counts} / 期待 {ref.expected()}）")
     tables = build_tables(ref, schemas, messages)
+    tables = {name: lake.to_iceberg_arrow(t) if name in lake.TELEMETRY_TABLES else t for name, t in tables.items()}
     ignored = {t: n for t, n in topic_counts.items() if t not in DATASETS}
 
     # 2. マニフェストを消す
     delete_file(derived, manifest_key(ref.session_id))
 
-    # 3. 新しい出力を書く（同名の古いファイルは上書き）
+    # 3〜5. 新しい出力を書く。frames は今までどおり Parquet のファイル、telemetry は Iceberg の表の置き場へ
+    catalog = lake.open_catalog(catalog_props)
     outputs: dict[str, list[WrittenFile]] = {}
     for spec in DATASETS.values():
         table = tables.get(spec.name)
-        is_frames = spec.name.startswith("frames")
-        outputs[spec.name] = (
-            write_dataset(derived, output_dir(spec, ref), table, is_frames, settings.frame_shard_max_bytes)
-            if table is not None
-            else []
-        )
-
-    # 4. 今回書かなかった古いファイルを消す
+        if table is None:
+            outputs[spec.name] = []  # このセッションにはこのトピックが無い（表からは古い行が消えるだけ）
+        elif spec.name in lake.TELEMETRY_TABLES:
+            outputs[spec.name] = [lake.write_data_file(catalog, spec.name, ref.session_id, table)]
+        else:
+            outputs[spec.name] = write_dataset(derived, output_dir(spec, ref), table, True, settings.frame_shard_max_bytes)
     _delete_stale(derived, ref, {f.path for files in outputs.values() for f in files})
+    return {
+        "outputs": {name: [asdict(f) for f in files] for name, files in outputs.items()},
+        "topic_counts": topic_counts,
+        "ignored": ignored,
+    }
 
-    # 5. 最後にマニフェストを書く（= 完了の印）
-    manifest = build_manifest(settings, raw, ref, outputs, topic_counts, ignored)
+
+def finish_session(settings: Settings, raw: Location, derived: Location, ref: SessionRef, output: dict[str, Any]) -> dict[str, Any]:
+    """Iceberg へのコミットが済んだセッションの仕上げ: マニフェストを書き（= 完了の印）、隔離記録を消す。"""
+    outputs = {name: [WrittenFile(**f) for f in files] for name, files in output["outputs"].items()}
+    manifest = build_manifest(settings, raw, ref, outputs, output["topic_counts"], output["ignored"], lake.TELEMETRY_TABLES)
     write_json(derived, manifest_key(ref.session_id), manifest)
-
-    # 6. 以前の隔離記録を消す
     delete_file(derived, quarantine_key(ref.session_id))
     log.info("%s: 変換しました %s", ref.session_id, {k: v["rows"] for k, v in manifest["outputs"].items()})
     return manifest

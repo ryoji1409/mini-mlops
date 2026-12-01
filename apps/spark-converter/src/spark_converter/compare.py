@@ -1,5 +1,9 @@
 """Ray 版（apps/converter）と Spark 版の出力を、セッション・データセットごとに照らし合わせる。
 
+既定で照合するのは frames だけ。Ray 版はフェーズ 7 から telemetry（imu / gnss）を Iceberg の表に書き、
+derived/telemetry/ の Parquet を更新しなくなったため（古い Parquet と比べても意味がない）。
+--dataset imu などで指定すれば telemetry も比べられる（フェーズ 7 より前の出力どうしを比べるとき）。
+
 ファイルの名前・分け方・row group は両者で違うので、ファイル単位では比べられない。そこで中身を比べる:
 - 行数
 - 中身のハッシュ: 行ごとに全列の xxhash64 を取り、セッションごとに足し合わせる（行の順番に依らない）
@@ -18,6 +22,9 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import TimestampType
 
 from converter.layout import DATASETS
+
+# 既定で照合するデータセット（DatasetSpec.name）
+DEFAULT_DATASETS = frozenset({"frames_front"})
 
 
 @dataclass(frozen=True)
@@ -64,12 +71,23 @@ def _summarize(df: DataFrame, columns: list[str]) -> dict[str, tuple[int, str]]:
     return {r["session_id"]: (int(r["n"]), str(r["h"])) for r in rows}
 
 
-def compare(spark: SparkSession, ray_uri: str, spark_uri: str, session_ids: set[str] | None = None) -> list[SessionDiff]:
-    """Ray 版の出力（ray_uri の下）と Spark 版の出力（spark_uri の下）を照らし合わせる。"""
+def compare(
+    spark: SparkSession,
+    ray_uri: str,
+    spark_uri: str,
+    session_ids: set[str] | None = None,
+    datasets: set[str] | frozenset[str] = DEFAULT_DATASETS,
+) -> list[SessionDiff]:
+    """Ray 版の出力（ray_uri の下）と Spark 版の出力（spark_uri の下）を、datasets のデータセットについて照らし合わせる。"""
+    unknown = set(datasets) - {spec.name for spec in DATASETS.values()}
+    if unknown:
+        raise ValueError(f"知らないデータセットです: {sorted(unknown)}")
     # Ray 版の timestamp はナノ秒（Parquet の TIMESTAMP(NANOS)）。Spark はそのままでは読めないので、整数として読む
     spark.conf.set("spark.sql.legacy.parquet.nanosAsLong", "true")
     diffs: list[SessionDiff] = []
     for spec in DATASETS.values():
+        if spec.name not in datasets:
+            continue
         ray_df = _read(spark, f"{ray_uri.rstrip('/')}/{spec.prefix}")
         spark_df = _read(spark, f"{spark_uri.rstrip('/')}/{spec.prefix}")
         frames = [d for d in (ray_df, spark_df) if d is not None]

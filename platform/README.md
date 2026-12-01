@@ -13,6 +13,8 @@
 | `kueue` | `kueue-system` | `oci://registry.k8s.io/kueue/charts/kueue` 0.20.7 | ジョブのキューイング（クォータの枠が空いたらジョブを受け入れる） | 3 |
 | `kubeflow-trainer` | `kubeflow-system` | `oci://ghcr.io/kubeflow/charts/kubeflow-trainer` 2.4.0（JobSet v0.13.0 を同梱） | 分散学習の operator（TrainJob → JobSet → Pod） | 4 |
 | `spark-operator` | `spark-operator` | `spark-operator/spark-operator` 2.6.0 | Spark のジョブの operator（SparkApplication → driver / executor の Pod）。Ray Data 版との比較用 | 2b |
+| `polaris` | `lakehouse` | `polaris/polaris` 1.9.0 | Iceberg の REST カタログ（Apache Polaris）。表が S3 のどこにあるか・権限を管理する。データは PostgreSQL | 7 |
+| `trino` | `lakehouse` | `trino/trino` 1.45.0（Trino 484） | SQL のクエリエンジン。Iceberg の表を読む・保守する。coordinator 1 台がワーカーを兼ねる | 7 |
 
 | Kustomize | 中身 | フェーズ |
 |---|---|---|
@@ -23,6 +25,7 @@
 | `manifests/kueue-preemption-test/` | （任意）プリエンプションを有効にした観察用のキュー。観察が終わったら消す | 3 |
 | `manifests/mlflow/` | MLflow トラッキングサーバー（Namespace `mlflow`、SQLite 用の PVC 1Gi、Deployment、Service） | 4 |
 | `manifests/training/` | CPU 用の学習の雛形 `torch-cpu`（ClusterTrainingRuntime）、Namespace `training` の環境変数と権限 | 4 |
+| `manifests/lakehouse/` | Namespace `lakehouse`、Polaris のデータを置く PostgreSQL 17（StatefulSet 1、PVC 2Gi）。Polaris の初期化の Job（`polaris-bootstrap-job.yaml`、1 回だけ手で apply） | 7 |
 
 ### Longhorn の構成（`values/longhorn.yaml`）
 
@@ -86,6 +89,19 @@
 - Kueue の data-processing キューに並べる（SparkApplication に `kueue.x-k8s.io/queue-name` ラベル）。動的割り当ては使わない（Kueue が対応していない）。
 - 手順は [docs/setup/02b-spark-convert.md](../docs/setup/02b-spark-convert.md)。
 
+### Polaris・Trino の構成（`values/polaris.yaml`・`values/trino.yaml`、`manifests/lakehouse/`）
+
+- **PostgreSQL**（`postgres:17.11-bookworm`、256Mi）: Polaris が使える DB は PostgreSQL と CockroachDB だけ（MySQL / MariaDB は未対応）。
+  Polaris の表は `polaris_schema` に作る（初回起動時の SQL で作成。無いと初期化が失敗する）。
+- **Polaris**（`apache/polaris:1.9.0`、1Gi）: persistence は `relational-jdbc`（既定の in-memory は再起動で消える）。
+  chart に初期化の仕組みが無いので、管理ツール（`apache/polaris-admin-tool:1.9.0`）の Job で realm `POLARIS` と root の資格情報を作る。
+  SeaweedFS に STS が無いので、カタログは `stsUnavailable: true`（Polaris は一時的な資格情報を配らず、変換器・Trino は自分のキーで S3 につなぐ）。
+- **Trino**（`trinodb/trino:484`、3Gi・JVM ヒープ 2G）: worker 0 台、coordinator がクエリも実行する（`node-scheduler.include-coordinator=true`）。
+  カタログは `iceberg` だけ（REST = Polaris、OAuth2 のクライアント資格情報、`vended-credentials-enabled=false`、S3 は native の実装でパス形式）。
+- 資格情報（DB のパスワード、Polaris の root・プリンシパル、S3 のキー）はすべて Secret（`polaris-db`・`polaris-root`・`polaris-storage`・`trino-iceberg`）。
+  リポジトリには入れない（手順書 07 の手順 1・5）。
+- ノードは固定していない（Trino は 3Gi の空きがあるノードに置かれる）。
+
 ### Kubeflow Trainer の構成（`values/kubeflow-trainer.yaml`、`manifests/training/`）
 
 - イメージ `ghcr.io/kubeflow/trainer/trainer-controller-manager:v2.4.0`、同梱の JobSet `registry.k8s.io/jobset/jobset:v0.13.0`。
@@ -126,6 +142,7 @@
 | 3 | [docs/setup/03-kueue.md](../docs/setup/03-kueue.md) | `kueue`、`manifests/kueue` |
 | 4 | [docs/setup/04-training.md](../docs/setup/04-training.md) | `kubeflow-trainer`、`manifests/mlflow`・`manifests/training`、Secret |
 | 2b（追加検証） | [docs/setup/02b-spark-convert.md](../docs/setup/02b-spark-convert.md) | `kueue` の更新（Spark 連携）、`spark-operator`、`manifests/pipelines`（spark-pipeline） |
+| 7 | [docs/setup/07-iceberg.md](../docs/setup/07-iceberg.md) | Secret、`manifests/lakehouse`、Polaris の初期化、`polaris`・`trino`、`manifests/pipelines`（pipeline-iceberg） |
 
 Helmfile は `-l name=<リリース名>` で 1 つずつ入れられます。`-l` なしの `helmfile -f platform/helmfile.yaml apply` は全リリースを入れます
 （SeaweedFS は `needs` で Longhorn の後、Longhorn は `wait` で起動を待つ）。

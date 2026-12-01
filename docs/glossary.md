@@ -1,6 +1,6 @@
 # 用語集
 
-フェーズ 5（動画の索引・データの選別・高速な読み出し）、フェーズ 6（画像の埋め込みと検索）、追加検証 2b（Spark での変換）で出てくる用語と、それを扱っているファイル。
+フェーズ 5（動画の索引・データの選別・高速な読み出し）、フェーズ 6（画像の埋め込みと検索）、フェーズ 7（Iceberg の表）、追加検証 2b（Spark での変換）で出てくる用語と、それを扱っているファイル。
 
 | 用語 | 意味 | 対応するファイル |
 |---|---|---|
@@ -34,3 +34,11 @@
 | s3a | Spark（Hadoop）から S3 を読み書きする部品と、その URI の形（`s3a://バケット/キー`）。接続先・認証は Spark の設定（`spark.hadoop.fs.s3a.*`）で渡す。hadoop-aws と AWS SDK の jar が要る | [apps/spark-converter/Dockerfile](../apps/spark-converter/Dockerfile)（jar）、[pipelines/mcap-convert-spark.yaml](../pipelines/mcap-convert-spark.yaml)（`sparkConf`） |
 | binaryFile | ファイルの中身を丸ごと 1 行（`content` 列のバイト列）として読む、Spark の読み込みの形式。Spark に MCAP の読み込みが無いので、これで読んで自前で解析する。1 ファイル 2GB まで | [apps/spark-converter/src/spark_converter/job.py](../apps/spark-converter/src/spark_converter/job.py)（`run_convert`） |
 | mapInArrow | Spark の表を、Python の関数に Arrow の形でまとめて渡し、返ってきた表を新しい DataFrame にする仕組み。1 行ずつではなくまとめて渡すので速い。MCAP の解析・デコードはこの中（executor）で行う | [job.py](../apps/spark-converter/src/spark_converter/job.py)（`_check_batches` / `_dataset_batches`） |
+| Apache Iceberg | Parquet などのファイルの集まりを「表」として扱うための形式。どのファイルが表に含まれるかを metadata（JSON と Avro のファイル）に記録し、ファイルの追加・削除をまとめて 1 回で切り替える（コミット）。Spark・Trino・Athena・PyIceberg など多くのエンジンが読める | [apps/converter/src/converter/lake.py](../apps/converter/src/converter/lake.py)、`s3://derived/iceberg/` |
+| スナップショット | Iceberg の表の、ある時点の版。コミットのたびに増える。古い版の中身も読める（タイムトラベル）が、古い版だけが参照するファイルは消せないので、保守（expire_snapshots）で古い版を消す | [pipelines/iceberg-maintenance.yaml](../pipelines/iceberg-maintenance.yaml) |
+| カタログ（Iceberg REST カタログ） | 表の名前（例 `telemetry.imu`）から、その表の今の metadata の場所を引く所。コミットの順番もここで決まる（同時のコミットは片方が衝突としてやり直す）。REST は API の決まった形で、Polaris・Glue Data Catalog・S3 Tables が同じ形で話す | [platform/values/polaris.yaml](../platform/values/polaris.yaml)、[platform/manifests/pipelines/configmap-iceberg.yaml](../platform/manifests/pipelines/configmap-iceberg.yaml) |
+| Apache Polaris | Iceberg REST カタログの実装（Apache のプロジェクト）。カタログ・名前空間・表と、誰が何をできるか（プリンシパル・ロール）を管理する。データは PostgreSQL に置く | [platform/values/polaris.yaml](../platform/values/polaris.yaml)、[docs/setup/07-iceberg.md](setup/07-iceberg.md) |
+| プリンシパル | Polaris にアクセスする利用者（ここでは変換器の `pipeline` と `trino`）。client_id と client_secret で OAuth2 のトークンを取る。権限はロール（プリンシパルのロール → カタログのロール → 権限）で付ける | [docs/setup/07-iceberg.md](setup/07-iceberg.md) 手順 5 |
+| 資格情報の配布（credential vending） | カタログが、表の場所だけに使える一時的な S3 の資格情報をクライアントに渡す仕組み。S3 の STS を使う。SeaweedFS には STS が無いので、この環境では使わない（各自のキーで S3 につなぐ） | [apps/converter/src/converter/lake.py](../apps/converter/src/converter/lake.py)（`catalog_properties`） |
+| Trino | 分散 SQL のクエリエンジン。Iceberg のコネクタで、カタログ経由で表を読む・保守する（optimize など）。Athena は Trino をもとにしたマネージドサービス | [platform/values/trino.yaml](../platform/values/trino.yaml)、[pipelines/iceberg-maintenance.yaml](../pipelines/iceberg-maintenance.yaml) |
+| 孤立ファイル（orphan files） | 表の置き場にあるが、どのスナップショットからも参照されていないファイル。変換がコミットの前に落ちたときなどにできる。保守（remove_orphan_files）で消す | [pipelines/iceberg-maintenance.yaml](../pipelines/iceberg-maintenance.yaml) |

@@ -58,7 +58,7 @@ s3://raw/device=<device_id>/date=<YYYY-MM-DD(UTC)>/session_id=<session_id>/metad
 
 ```
 ┌──────── ホスト ────────┐        ┌──────────── GHCR（非公開） ────────────┐
-│ docker buildx build     │ push   │ ghcr.io/<user>/mini-mlops-converter:0.2.1│
+│ docker buildx build     │ push   │ ghcr.io/<user>/mini-mlops-converter:0.3.0│
 │   --push ───────────────┼───────▶│ （タグ = 変換器のバージョン）            │
 │  argo submit            │        └─────────────────────┬───────────────────┘
 └──────────┬──────────────┘                              │ pull（Secret ghcr-pull）
@@ -520,6 +520,48 @@ Workflow select-and-curate -p sql=candidates ─▶ s3://curated/<名前>/v<N>/�
 | 部品 | requests / limits | 予算 |
 |---|---|---|
 | 埋め込みの Job | 2 CPU / 1536Mi、limit 2 CPU / 2560Mi、重みの emptyDir 上限 2Gi | data-processing キューの枠（2 CPU / 5.5Gi）の中。実測で 1 フレーム約 0.23 秒、メモリ最大約 0.9GB |
+
+## フェーズ 7 時点（Iceberg の表・Apache Polaris・Trino）
+
+変換器が telemetry（imu / gnss）を Iceberg の表に書き、表の一覧を Apache Polaris（Iceberg REST カタログ）が管理し、Trino で読む・保守する。
+frames（JPEG）と、マニフェスト・隔離記録は今までどおり（データセット作成が読む）。手順は [setup/07-iceberg.md](setup/07-iceberg.md)。
+
+```
+Argo（mcap-convert）
+  └─ convert: RayJob
+       worker（Ray のタスク、セッションごと）: MCAP をデコード → frames は Parquet、telemetry は表の置き場に Parquet を書く（コミットしない）
+       driver（Ray head）: 表ごとに 1 回コミット（そのセッションの古い行を消す + 今回のファイルを足す）→ マニフェストを書く
+                │ Iceberg REST（OAuth2）
+                ▼
+Namespace lakehouse
+  Polaris（カタログ mini_mlops）──▶ PostgreSQL（Polaris のデータ）
+  Trino（coordinator 1）──REST──▶ Polaris
+                │ S3（各自のキー。SeaweedFS に STS が無いので、Polaris は資格情報を配らない）
+                ▼
+s3://derived/iceberg/telemetry/{imu,gnss}/{data,metadata}/
+```
+
+### なぜ Iceberg・Polaris・Trino か
+
+表の形式（Iceberg）とカタログの口（Iceberg REST）を固定すれば、部品ごとに AWS のマネージドへ差し替えられる:
+カタログ → Glue Data Catalog / S3 Tables、Trino → Athena。変換器は環境変数（`PYICEBERG_CATALOG__MINI_MLOPS__*`）の接続先を替えるだけ。
+追加検証 2b（Spark）では「マネージドに持っていける」が Spark を検討した理由だったが、その役目は表の形式とカタログの口が担える。
+
+### 設計判断
+
+- **変換器が直接書く**（別の取り込みジョブを作らない）: 変換の出力そのものが表になっていないと、Ray から Iceberg に書く形を確かめられない
+- **コミットは driver で表ごとに 1 回**: Iceberg は楽観的な同時実行で、各タスクが並行にコミットすると衝突とやり直しが増える。
+  「ファイルは並列に書き、コミットは 1 か所」が Iceberg の定石。コミットの前に落ちたファイルは、保守の remove_orphan_files で消える
+- **1 つのトランザクションで「消す + 足す」**: 作り直したセッションの行が、読む側に二重にも欠けても見えない。
+  デバイスごとのワークフローが同時にコミットして衝突したときは、PyIceberg が表を読み直して自動でやり直す
+- **マニフェストはコミットの後**: imu をコミットした後、gnss の前に落ちても、マニフェストが無いので次回に両方入れ替わる（行は重複しない）
+- **時刻はマイクロ秒**: Iceberg v2 の timestamp はマイクロ秒まで。ナノ秒の値は `log_time_ns` に残る（1 マイクロ秒未満の端数があれば失敗させる）
+- **パーティション**: `device_id` + `timestamp` の日。今の Hive 形式（device / date / session_id）に近く、Trino の絞り込みが効く
+- **STS なし**: SeaweedFS には STS が無いので、カタログは `stsUnavailable: true`、PyIceberg は資格情報の配布の要求（`X-Iceberg-Access-Delegation`）を外す。
+  AWS では Polaris（や Glue / S3 Tables）が一時的な資格情報を配る形にできる
+- **Trino は coordinator 1 台**: メモリが小さいので worker の Pod を作らない（3Gi・JVM ヒープ 2G）
+- **保守は手で**（`iceberg-maintenance`）: 1 セッション 1 ファイルで書くので、ファイルが細かくなる。まとめるのは Trino の optimize。
+  まとめた後に 1 セッションを作り直すと、そのファイルは PyIceberg が書き直す（他のセッションの行は残る）
 
 ## 追加検証 2b: Apache Spark での変換（Ray Data 版との比較）
 

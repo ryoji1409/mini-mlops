@@ -25,6 +25,7 @@ CPU だけの小さな Kubernetes クラスタで組み立てて動かす検証�
 | KubeRay operator | 0.5GB |
 | Ray クラスタ（head + worker 2） | 6GB |
 | Spark Operator（比較用）と Spark のジョブ（driver + executor 2） | 0.5GB + 約 4.6GB（Ray クラスタと同時には動かさない） |
+| Iceberg 一式（Trino 3GB・Polaris 1GB・PostgreSQL 0.25GB） | 約 4.3GB（フェーズ 7） |
 | Kubeflow Trainer + 学習ジョブ（worker 2） | 4GB |
 | MLflow | 1GB |
 | その他（Qdrant / 監視など） | 必要になったフェーズで追加 |
@@ -52,6 +53,7 @@ CPU だけの小さな Kubernetes クラスタで組み立てて動かす検証�
 | 4 | CPU で分散学習（Kubeflow Trainer v2 / Ray Train）と MLflow による実験管理 | [docs/setup/04-training.md](docs/setup/04-training.md) |
 | 5 | 動画の索引・データの選別・高速な読み出し（H.265 の GOP 単位の Range GET、DuckDB による選別、経路ラスタ） | [docs/setup/05-video-index.md](docs/setup/05-video-index.md) |
 | 6 | 画像の埋め込み（SigLIP）と LanceDB での検索。検索結果の segment_id を選別に渡して学習用データセットにする | [docs/setup/06-embedding-search.md](docs/setup/06-embedding-search.md) |
+| 7 | 変換器が telemetry を Iceberg の表に書き、Apache Polaris（REST カタログ）で管理し、Trino で読む・保守する | [docs/setup/07-iceberg.md](docs/setup/07-iceberg.md) |
 | 2b（追加検証） | フェーズ 2 の変換を Apache Spark（Spark Operator + Kueue）でも行い、Ray Data 版と比べる（[比較](docs/ray-vs-spark.md)） | [docs/setup/02b-spark-convert.md](docs/setup/02b-spark-convert.md) |
 
 用語は [docs/glossary.md](docs/glossary.md) にまとめています。

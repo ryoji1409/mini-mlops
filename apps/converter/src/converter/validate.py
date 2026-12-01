@@ -1,15 +1,16 @@
-"""DuckDB による検証（validate コマンド）。
+"""検証（validate コマンド）。
 
-derived の Parquet を DuckDB で実際に数え、セッションごと・トピックごとの行数が
-raw の metadata.json の message_count と一致するかを確認する。
-マニフェストの数字ではなく、Parquet そのものを数えるのがポイント（書き込みの取りこぼしも見つかる）。
+出力を実際に数え、セッションごと・トピックごとの行数が raw の metadata.json の message_count と一致するかを確認する。
+- frames: derived の Parquet を DuckDB で数える
+- telemetry（imu / gnss）: Iceberg の表を PyIceberg で数える（表の今のスナップショットの中身）
+マニフェストの数字ではなく、出力そのものを数えるのがポイント（書き込みの取りこぼしも見つかる）。
 
 セッションごとの判定:
     OK          … マニフェストがあり（入力 sha256・変換器の版が一致）、全データセットの行数が一致
     QUARANTINED … 隔離されている（ワークフローは成功扱い。--fail-on-quarantine で失敗にできる）
     MISMATCH    … 行数が一致しない                → 失敗
     MISSING     … 変換も隔離もされていない        → 失敗
-さらに、マニフェストの無いセッションの Parquet（途中で落ちた残骸など）が残っていたり、
+さらに、マニフェストの無いセッションの Parquet や表の行（途中で落ちた残骸など）が残っていたり、
 Parquet として読めないファイルが混ざっていたりしても失敗にする。
 """
 
@@ -24,6 +25,7 @@ from typing import Any
 
 import duckdb
 
+from converter import lake
 from converter.config import S3Settings, Settings
 from converter.discover import check_devices_exist, list_raw_sessions
 from converter.layout import DATASETS, SessionRef, manifest_key, quarantine_key
@@ -94,7 +96,7 @@ def _check_session(ref: SessionRef, manifest: dict[str, Any] | None, quarantine:
             got = counts[spec.name].get(ref.session_id, 0)
             in_manifest = manifest["outputs"].get(spec.name, {}).get("rows", 0)  # type: ignore[index]
             if not (want == got == in_manifest):
-                diffs.append(f"{spec.name}: metadata={want} parquet={got} manifest={in_manifest}")
+                diffs.append(f"{spec.name}: metadata={want} output={got} manifest={in_manifest}")
         if diffs:
             return SessionCheck(ref.session_id, "MISMATCH", "; ".join(diffs))
         detail = ", ".join(f"{s.name}={counts[s.name].get(ref.session_id, 0)}" for s in DATASETS.values())
@@ -131,9 +133,15 @@ def run_validate(
     refs, invalid = list_raw_sessions(raw, device_ids)
     check_devices_exist(device_ids, refs, invalid)
     con = connect(settings.s3, use_s3=settings.derived_uri.startswith("s3://"))
+    catalog = lake.open_catalog()
     counts: dict[str, dict[str, int]] = {}
     unreadable: list[str] = []
     for spec in DATASETS.values():
+        if spec.name in lake.TELEMETRY_TABLES:
+            identifier = lake.TELEMETRY_TABLES[spec.name]
+            # 表がまだ無い（1 回も変換していない）なら 0 件
+            counts[spec.name] = lake.count_by_session(catalog, spec.name, device_ids) if catalog.table_exists(identifier) else {}
+            continue
         try:
             counts[spec.name] = _count_all(con, settings.derived_uri, spec.prefix, device_ids)
         except duckdb.Error as e:
@@ -159,7 +167,7 @@ def run_validate(
     for c in checks:
         log.info("  %-11s %-32s %s", c.status, c.session_id, c.detail)
     for d in orphans:
-        log.error("  ORPHAN      %-32s マニフェストの無い Parquet が残っています", d)
+        log.error("  ORPHAN      %-32s マニフェストの無い出力（Parquet か表の行）が残っています", d)
     for key in invalid:
         log.error("  INVALID     %s（metadata.json を読めません）", key)
 

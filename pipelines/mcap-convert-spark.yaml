@@ -25,7 +25,7 @@ spec:
     parameters:
       - name: spark-converter-image
         # タグ = apps/spark-converter/pyproject.toml の version（= マニフェストに記録される変換器の版）
-        value: ghcr.io/OWNER/mini-mlops-spark-converter:0.1.1
+        value: ghcr.io/OWNER/mini-mlops-spark-converter:0.1.2
       - name: force
         value: "false"
         enum: ["false", "true"]

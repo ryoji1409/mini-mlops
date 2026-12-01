@@ -14,7 +14,7 @@ Ray 版との比較のために作りました（比較の結果は [docs/ray-vs
 | コマンド | 中身 |
 |---|---|
 | `spark-converter convert --raw URI --out URI [--force] [--device-id ID]` | 未処理のセッションを変換する。隔離があっても終了コード 0、処理側の失敗（failed）があれば 1 |
-| `spark-converter compare --ray URI --spark URI [--fail-on-diff]` | Ray 版と Spark 版の出力を、セッション・データセットごとに行数と中身のハッシュで照合する |
+| `spark-converter compare --ray URI --spark URI [--dataset NAME ...] [--fail-on-diff]` | Ray 版と Spark 版の出力を、セッション・データセットごとに行数と中身のハッシュで照合する。既定は frames だけ（下の注意） |
 
 クラスタでは `spark-submit … /opt/spark-converter/main.py convert …` の形で起動します（SparkApplication の `mainApplicationFile`）。
 
@@ -64,6 +64,10 @@ Ray 版との違い:
 MCAP は 1 行が 1 ファイル丸ごとなので、Arrow で Python に渡す 1 回分を 1 ファイルにしています（`spark.sql.execution.arrow.maxRecordsPerBatch=1` を変換の間だけ設定）。
 既定（1 回 10000 行）のままだと、大きな MCAP が何本も一度に渡り、executor の Python のメモリが溢れます。結果の `max_files_per_batch` が 1 であることで確かめられます。
 
+**照合は frames だけ（0.1.2 から）**: Ray 版はフェーズ 7 から telemetry（imu / gnss）を Iceberg の表に書き、
+`derived/telemetry/` の Parquet は更新しません。古い Parquet と比べても意味がないので、既定で frames だけを照合します。
+フェーズ 7 より前の出力どうしを比べるときは `--dataset imu --dataset gnss --dataset frames_front`。
+
 ## 実行手順
 
 クラスタでは [docs/setup/02b-spark-convert.md](../../docs/setup/02b-spark-convert.md) の手順で動かします。
@@ -82,7 +86,7 @@ uv で入れた Python 3.12・依存・この変換器を足しています。Py
 
 ```bash
 cd apps/spark-converter
-uv run python tests/make_fixtures.py /tmp/spark-fixtures      # raw（4 セッション）と Ray 版の出力を作る
+uv run python tests/make_fixtures.py /tmp/spark-fixtures      # raw（4 セッション）と Ray 版の出力を作る（Ray 版の telemetry は使い捨ての SQLite のカタログの Iceberg に）
 docker run --rm -v /tmp/spark-fixtures:/fixtures:ro -v /tmp/spark-out:/out mini-mlops-spark-converter:dev \
   bash -c 'spark-submit --master "local[2]" /opt/spark-converter/main.py convert --raw file:///fixtures/raw --out file:///out &&
            spark-submit --master "local[1]" /opt/spark-converter/main.py compare --ray file:///fixtures/ray-derived --spark file:///out'

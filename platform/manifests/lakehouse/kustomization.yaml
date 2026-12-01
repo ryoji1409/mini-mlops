@@ -1,0 +1,9 @@
+# Iceberg の部品のうち、Helm を使わないもの（Namespace と PostgreSQL）。フェーズ 7 で導入。
+# 適用: kubectl apply -k platform/manifests/lakehouse
+# Polaris と Trino は Helmfile（platform/helmfile.yaml）。Secret は秘密情報なので docs/setup/07-iceberg.md 手順 1 で作る。
+# Polaris の初期化（bootstrap）の Job は 1 回だけ流すので、ここには入れない（polaris-bootstrap-job.yaml を手順 3 で apply）。
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - postgres.yaml
