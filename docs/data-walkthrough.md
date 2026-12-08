@@ -77,6 +77,28 @@ MCAP の中は、こう並んでいます（行指向。届いた順に後ろへ
 "file": { "size_bytes": 5787578, "sha256": "fd17f103…" }
 ```
 
+### metadata.json は誰が作るか
+
+raw の `metadata.json` は、**合成データの生成器（apps/mcap-generator）が MCAP と同時に書き出します**
+（[writer.py](../apps/mcap-generator/src/mcap_generator/writer.py) の `_build_metadata`）。
+MCAP を書き終えてから、その sha256・サイズ、トピックごとの実際の件数、生成に使った条件（時間帯・天候・物体の数）を記録します。
+
+| 段階 | 誰が | metadata.json に対して何をするか |
+|---|---|---|
+| 作る | mcap-generator | MCAP と同時に書き出す |
+| 確かめる | [scripts/validate-mcap.sh](../scripts/README.md) | MCAP の sha256・サイズ、`mcap info` の件数が metadata.json と一致するか |
+| 置く | [scripts/upload-raw.sh](../scripts/README.md) | 内容から置き場所（`device=…/date=…/session_id=…`）を決め、**最後に**アップロードする。「metadata.json があれば、そのセッションは揃っている」という印になる |
+| 使う | converter、indexer | 変換対象の一覧、事前の検査、件数の照合、タグ（時間帯・天候）の元 |
+
+生成器を通らない MCAP を取り込むときは、MCAP から metadata.json を作る道具が別に要ります（このリポジトリにはまだない）。
+
+- MCAP から読み取れる項目（sha256、サイズ、トピックごとの件数、開始・終了時刻）は、`mcap info` などで機械的に作れる
+- `conditions`（時間帯・天候など）は MCAP からは分からない。生成器だから知っている正解の値なので、人が付けるか、
+  別の推定（例えば画像の埋め込み検索）で補う必要がある
+
+なお、Iceberg の `metadata.json`（`derived/iceberg/…/metadata/00002-….metadata.json`）は別物です。
+表にコミットするたびに PyIceberg や Trino が自動で書くもので、人が用意するものではありません（「8. Iceberg のテーブル形式」）。
+
 ## 3. converter の処理の流れ
 
 Argo が Pod の中で、次の 3 つのコマンドを順に動かします。
