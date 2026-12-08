@@ -445,7 +445,69 @@ S3 には「複数のファイルをまとめて一度に置き換える」機�
 
 この環境で PostgreSQL を使っているのは、カタログに Polaris を選んだためで、Iceberg の都合ではありません。
 
-## 9. 手元で試す
+## 9. 部品の役割（S3・Iceberg・Polaris・Trino・PyIceberg・DuckDB）
+
+Iceberg の表を読むにはカタログ（ここでは Apache Polaris）が要りますが、**データ本体は Polaris を通りません**。
+Polaris が答えるのは「表の今の版はどこか」だけで、Trino や PyIceberg は S3 の Parquet を自分で直接読みます。
+
+| 部品 | 種類 | 役割 | 図書館に例えると |
+|---|---|---|---|
+| SeaweedFS（S3） | ストレージ | ファイルを置く場所。中身の意味は知らない | 書庫 |
+| Parquet | ファイル形式 | 1 つ 1 つのデータファイル（列指向） | 本 |
+| Iceberg | 表の形式（仕様。動くソフトではない） | metadata.json・manifest・Parquet を組み合わせて「表」にする決まりごと | 目録の書き方の決まり |
+| Apache Polaris | カタログ（REST の API サーバー） | 「表の名前 → 今の metadata.json」を管理する。コミットの受付（指し先の付け替え）と権限 | 受付カウンター |
+| PostgreSQL | RDB | Polaris の記録を保存する | カウンターの台帳 |
+| Trino | SQL エンジン（サーバー） | SQL を受けて、どのファイルを読むか決め、読んで集計する | 調べものをする人（SQL で頼む） |
+| PyIceberg | Python のライブラリ | Python から Iceberg の表を読み書きする。converter と validate が使う | 同じことを Python から行う道具 |
+| DuckDB | SQL エンジン（ライブラリ） | Parquet を S3 から直接読む。frames・索引・タグはこれで読む | カウンターを通さず、棚から直接本を取る人 |
+
+### 読むとき（Trino）
+
+`SELECT count(*) FROM iceberg.telemetry.imu` を実行すると:
+
+```
+Trino ──①「telemetry.imu はどこ？」（REST、トークン付き）──▶ Polaris ──▶ PostgreSQL
+      ◀─②「今の版は s3://…/00002-….metadata.json」────────────┘
+  │
+  ├─③ metadata.json → manifest list → manifest を S3 から読む（目録をたどる）
+  ├─④ 条件に合うデータファイルだけ選ぶ（パーティション、最小値・最大値）
+  └─⑤ その Parquet を S3 から直接読んで集計する
+```
+
+Polaris が関わるのは ①② だけで、③〜⑤ は Trino と S3 の間で完結します。
+PyIceberg も同じ手順で読むので、同じ Polaris に聞けば Trino と同じ版・同じ件数になります（[setup/07-iceberg.md](setup/07-iceberg.md) 手順 11）。
+
+### 書くとき（converter）
+
+```
+converter（PyIceberg）
+  ├─① Parquet を S3 に直接書く（まだ表の一部ではない）
+  └─②「今の版が 00001 のままなら、00002 に付け替えて」──▶ Polaris ──▶ PostgreSQL に記録
+                                                    （ほかの書き手が先に変えていたら拒否 → 読み直してやり直す）
+```
+
+### カタログが無いとどうなるか
+
+| やりたいこと | カタログなしで | 理由 |
+|---|---|---|
+| frames・索引・タグを読む（ふつうの Parquet） | できる（DuckDB で直接） | 表の版の管理が要らない。置いた場所を読むだけ |
+| Iceberg の表を、名前で読む | できない | 「今の版はどれか」を誰も知らない |
+| Iceberg の表を、metadata.json のパスを指定して読む | 読むだけならできる | 最新の版を自分で探す必要があり、古い版を読む恐れがある |
+| Iceberg の表に書く | 安全にはできない | 付け替えを 1 か所で受け付ける者がいないと、2 つの書き手が同時に書いたとき片方の変更が消える |
+
+カタログは、検索のためというより、**表の「今の版」を 1 つに決め、同時に書いても壊れないようにするため**に要ります。
+Polaris でなくてもよく、テストでは同じコードのまま SQLite のカタログで動きます（「カタログに RDB は必須か」）。
+
+### このリポジトリで、誰がどこで使っているか
+
+| 部品 | 使う所 |
+|---|---|
+| Polaris、Trino、PostgreSQL | Namespace `lakehouse` で常に動いているサーバー |
+| PyIceberg | converter（書く）、validate（数える）、ホストからの確認（[setup/07-iceberg.md](setup/07-iceberg.md) 手順 11） |
+| Trino | 手で SQL を投げるとき、保守のワークフロー（[pipelines/iceberg-maintenance.yaml](../pipelines/iceberg-maintenance.yaml)） |
+| DuckDB | validate の frames の件数、indexer の選別 |
+
+## 10. 手元で試す
 
 クラスタを使わず、ローカルのディレクトリを raw / derived / curated に見立てて、converter と indexer を動かせます
 （テストと同じく、Iceberg のカタログは SQLite）。`L` は作業用のディレクトリです。
