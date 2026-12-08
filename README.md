@@ -56,13 +56,13 @@ CPU だけの小さな Kubernetes クラスタで組み立てて動かす検証�
 | 7 | 変換器が telemetry を Iceberg の表に書き、Apache Polaris（REST カタログ）で管理し、Trino で読む・保守する | [docs/setup/07-iceberg.md](docs/setup/07-iceberg.md) |
 | 2b（追加検証） | フェーズ 2 の変換を Apache Spark（Spark Operator + Kueue）でも行い、Ray Data 版と比べる（[比較](docs/ray-vs-spark.md)） | [docs/setup/02b-spark-convert.md](docs/setup/02b-spark-convert.md) |
 
-用語は [docs/glossary.md](docs/glossary.md) にまとめています。
+用語は [docs/glossary.md](docs/glossary.md) に、1 つの MCAP がどのコードを通ってどんなデータになるかは [docs/data-walkthrough.md](docs/data-walkthrough.md) にまとめています。
 
 ## ディレクトリ
 
 | パス | 中身 |
 |---|---|
-| `docs/` | 手順書（`setup/`）、構成図とデータの流れ（architecture.md）、用語集（glossary.md）、Ray Data と Spark の比較（ray-vs-spark.md） |
+| `docs/` | 手順書（`setup/`）、構成図とデータの流れ（architecture.md）、用語集（glossary.md）、Ray Data と Spark の比較（ray-vs-spark.md）、コードとデータの流れの解説（data-walkthrough.md） |
 | `platform/` | Helmfile で入れる基盤部品（Longhorn / SeaweedFS / Argo Workflows / KubeRay / Kueue / Kubeflow Trainer / Spark Operator）、MLflow（`manifests/mlflow/`）、自前のマニフェスト（`manifests/`）、設定の雛形（`templates/`） |
 | `apps/mcap-generator/` | 合成 MCAP 生成器（uv プロジェクト、ホストで実行。`--video` で H.265 の動画・予定ルート・正解値も） |
 | `apps/converter/` | MCAP → Parquet 変換器（Ray Data、uv プロジェクト + Dockerfile） |
