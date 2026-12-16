@@ -1,0 +1,29 @@
+[project]
+name = "lake-inventory"
+version = "0.1.0"
+description = "データレイク（raw / derived / curated と Iceberg の表）に何があるかを一覧にする、棚卸しのノートブックと小さなライブラリ。"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+# バージョンは固定する（ほかのアプリと同じ版に揃えている）
+dependencies = [
+    # ノートブックの表示用（DataFrame を表として表示する）
+    "pandas==2.3.3",
+    # Parquet のフッター（件数・スキーマ）を読む。S3 も pyarrow の FileSystem で読む
+    "pyarrow==23.0.1",
+    # Iceberg の表の一覧・スナップショット。sql-sqlite は手元で SQLite のカタログを使うとき用
+    "pyiceberg[pyarrow,sql-sqlite]==0.12.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    # ノートブックを VS Code などのエディタで実行するためのカーネル（JupyterLab は入れない）
+    "ipykernel==7.4.0",
+    "pytest==9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -73,6 +73,7 @@ CPU だけの小さな Kubernetes クラスタで組み立てて動かす検証�
 | `apps/trainer/` | シーン分類の分散学習（PyTorch CPU + DDP。torchrun / Ray Train）、モデル登録、系譜の確認、動画のサンプルを Range GET + 先読みで読むローダー（uv プロジェクト + Dockerfile） |
 | `apps/embedder/` | キーフレームの画像埋め込み（SigLIP、重みは MLflow のモデルレジストリ）、LanceDB の表、テキスト・画像での検索と precision@k の評価（uv プロジェクト + Dockerfile） |
 | `apps/mlflow-server/` | MLflow トラッキングサーバーのイメージ（公式イメージ + boto3） |
+| `notebooks/` | データレイクの棚卸し（どのゾーンに何がどれだけあるか、Iceberg の表の件数）のノートブックと小さなライブラリ（uv プロジェクト） |
 | `pipelines/` | Argo WorkflowTemplate（mcap-convert: 変換、train-scene-classifier: データセット作成 → 学習 → 登録、build-video-index / select-and-curate: 動画の索引・選別、embed-video / video-index-and-embed: 埋め込み、mcap-convert-spark: Spark 版の変換と照合） |
 | `scripts/` | 手作業では難しい処理だけのスクリプト（MCAP の検証、raw へのアップロード） |
 | `output/` | 生成した MCAP の置き場（.gitignore 済み） |
