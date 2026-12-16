@@ -445,6 +445,53 @@ S3 には「複数のファイルをまとめて一度に置き換える」機�
 
 この環境で PostgreSQL を使っているのは、カタログに Polaris を選んだためで、Iceberg の都合ではありません。
 
+### Parquet との関係と、ほかのテーブル形式
+
+Parquet は「1 つのファイルの中身の形式」、Iceberg は「たくさんの Parquet ファイルを束ねて 1 つの表にする決まり」で、層が違います。
+このように「データレイクのファイルの束を、データベースの表のように安全に扱えるようにする層」を
+**テーブル形式（オープンテーブルフォーマット）** と呼び、Iceberg はその 1 つです。
+
+```
+テーブル形式（Iceberg など） … どのファイルが表に含まれるか、スキーマ、スナップショット
+   └─ ファイル形式（Parquet）  … 1 ファイルの中の列の並べ方、圧縮、統計
+```
+
+Parquet だけでも読めますが、次のことは自分で作る必要があります（このリポジトリの frames では、マニフェストと `_delete_stale` で自作している）。
+
+- 書きかけのファイルを読ませない仕組み（原子的なコミット）
+- 古いファイルの片付け
+- 列の追加・名前変更への対応（Iceberg は Parquet の各列に「フィールド ID」を書き込み、名前ではなく ID で対応させる）
+
+同じ役割の主なテーブル形式:
+
+| 名前 | 発祥 | ライセンス | 特徴 |
+|---|---|---|---|
+| **Apache Iceberg**（このリポジトリで使用） | Netflix（米） | Apache 2.0 | 特定のエンジンに依存しない。カタログの決まり（REST）もある。読み書きできるエンジンが最も幅広い |
+| **Delta Lake** | Databricks（米）、現在は Linux Foundation | Apache 2.0 | Spark との相性が良い。`_delta_log/` に変更履歴を JSON で積み上げる |
+| **Apache Hudi** | Uber（米） | Apache 2.0 | 頻繁な更新・upsert や、増分の取り込みに強い |
+| **Apache Paimon** | Alibaba（中国）、元は Flink Table Store | Apache 2.0 | ストリーミング（Flink）向け |
+
+少し違う系統:
+
+| 名前 | 発祥 | 特徴 |
+|---|---|---|
+| **Hive テーブル**（昔ながらの方式） | Facebook（米） | 「ディレクトリ = パーティション」。ファイル一覧はその都度ディレクトリを列挙する。原子的なコミットが無い（Iceberg などは、この弱点を解くために生まれた） |
+| **Lance**（このリポジトリで使用） | LanceDB（米） | ファイル形式と表の形式を兼ねる。ベクトル検索・ランダムアクセスに強い |
+| **DuckLake** | DuckDB Labs（オランダ） | 2025 年に登場。メタデータをファイルではなく SQL データベースに持つ |
+
+形式どうしのメタデータを変換する **Apache XTable** もあり、「Iceberg で書いて Delta Lake として読む」こともできます。
+
+このリポジトリでの使い分け:
+
+| データ | 形式 |
+|---|---|
+| telemetry（imu / gnss） | Iceberg（Parquet のファイル + Iceberg の目録） |
+| frames・索引・タグ | 素の Parquet（テーブル形式なし。DuckDB で直接読む。完了の印はマニフェスト） |
+| 埋め込み | Lance（LanceDB） |
+
+Iceberg にしたのは、Ray（PyIceberg）・Trino・Spark・DuckDB など多くのエンジンから読み書きでき、
+カタログも REST の決まりで差し替えられるためです。Delta Lake は Spark 中心の環境なら有力な選択肢です。
+
 ## 9. 部品の役割（S3・Iceberg・Polaris・Trino・PyIceberg・DuckDB）
 
 Iceberg の表を読むにはカタログ（ここでは Apache Polaris）が要りますが、**データ本体は Polaris を通りません**。
