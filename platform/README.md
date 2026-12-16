@@ -15,6 +15,7 @@
 | `spark-operator` | `spark-operator` | `spark-operator/spark-operator` 2.6.0 | Spark のジョブの operator（SparkApplication → driver / executor の Pod）。Ray Data 版との比較用 | 2b |
 | `polaris` | `lakehouse` | `polaris/polaris` 1.9.0 | Iceberg の REST カタログ（Apache Polaris）。表が S3 のどこにあるか・権限を管理する。データは PostgreSQL | 7 |
 | `trino` | `lakehouse` | `trino/trino` 1.45.0（Trino 484） | SQL のクエリエンジン。Iceberg の表を読む・保守する。coordinator 1 台がワーカーを兼ねる | 7 |
+| `argo-events` | `argo-events` | `argo/argo-events` 2.4.28（v1.9.11） | イベント駆動の起動（raw へのアップロード → 変換のワークフロー）。controller だけ。EventBus などは `manifests/events` | 8 |
 
 | Kustomize | 中身 | フェーズ |
 |---|---|---|
@@ -26,6 +27,7 @@
 | `manifests/mlflow/` | MLflow トラッキングサーバー（Namespace `mlflow`、SQLite 用の PVC 1Gi、Deployment、Service） | 4 |
 | `manifests/training/` | CPU 用の学習の雛形 `torch-cpu`（ClusterTrainingRuntime）、Namespace `training` の環境変数と権限 | 4 |
 | `manifests/lakehouse/` | Namespace `lakehouse`、Polaris のデータを置く PostgreSQL 17（StatefulSet 1、PVC 2Gi）。Polaris の初期化の Job（`polaris-bootstrap-job.yaml`、1 回だけ手で apply） | 7 |
+| `manifests/events/` | Argo Events の EventBus（NATS JetStream 1 台、PVC 1Gi）、raw のアップロードを受ける EventSource（webhook）、変換を起動する Sensor とその権限（すべて Namespace `mlops`） | 8 |
 
 ### Longhorn の構成（`values/longhorn.yaml`）
 

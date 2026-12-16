@@ -1,0 +1,41 @@
+# EventBus: EventSource（イベントの受け口）と Sensor（イベントを見て動く側）の間でイベントを運ぶ通り道。
+# NATS JetStream（チャートの controller 設定で版を 2.10.29 の 1 組だけにしてある）を使う。
+#
+# 1 台構成にしている（検証の目的は「仕組みが将来も使えるか」なので、可用性は扱わない）。
+# replicas が 2 以下だと、Argo Events はクラスタを組まない単体の NATS の設定で起動する。
+# EventSource / Sensor は eventBusName を省略すると、同じ Namespace の EventBus「default」を使う。
+apiVersion: argoproj.io/v1alpha1
+kind: EventBus
+metadata:
+  name: default
+  namespace: mlops
+spec:
+  jetstream:
+    version: "2.10.29"
+    replicas: 1
+    # ストリーム（イベントの保存先）の設定。controller の既定値に上書きで合わさる
+    #   replicas 1   … 1 台なので複製しない
+    #   maxAge 72h   … 3 日たったイベントは消す（Sensor が止まっていても 3 日分は残る）
+    #   duplicates   … 同じ ID のイベントを 5 分間は重複として捨てる（NATS 側の重複除去）
+    streamConfig: |
+      replicas: 1
+      maxAge: 72h
+      duplicates: 300s
+    # NATS の再起動でイベントが消えないよう、ストリームを Longhorn の PVC に置く
+    persistence:
+      storageClassName: longhorn
+      accessMode: ReadWriteOnce
+      volumeSize: 1Gi
+    # EventBus の Pod は 3 コンテナ（NATS 本体・設定の再読み込み・メトリクス）。すべてに requests / limits を付ける
+    containerTemplate:
+      resources:
+        requests: { cpu: 50m, memory: 128Mi }
+        limits: { cpu: 500m, memory: 256Mi }
+    reloaderContainerTemplate:
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { cpu: 100m, memory: 32Mi }
+    metricsContainerTemplate:
+      resources:
+        requests: { cpu: 10m, memory: 16Mi }
+        limits: { cpu: 100m, memory: 32Mi }

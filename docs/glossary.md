@@ -42,3 +42,8 @@
 | 資格情報の配布（credential vending） | カタログが、表の場所だけに使える一時的な S3 の資格情報をクライアントに渡す仕組み。S3 の STS を使う。SeaweedFS には STS が無いので、この環境では使わない（各自のキーで S3 につなぐ） | [apps/converter/src/converter/lake.py](../apps/converter/src/converter/lake.py)（`catalog_properties`） |
 | Trino | 分散 SQL のクエリエンジン。Iceberg のコネクタで、カタログ経由で表を読む・保守する（optimize など）。Athena は Trino をもとにしたマネージドサービス | [platform/values/trino.yaml](../platform/values/trino.yaml)、[pipelines/iceberg-maintenance.yaml](../pipelines/iceberg-maintenance.yaml) |
 | 孤立ファイル（orphan files） | 表の置き場にあるが、どのスナップショットからも参照されていないファイル。変換がコミットの前に落ちたときなどにできる。保守（remove_orphan_files）で消す | [pipelines/iceberg-maintenance.yaml](../pipelines/iceberg-maintenance.yaml) |
+| Argo Events | イベント（ファイルの到着、HTTP の呼び出しなど）をきっかけに、Kubernetes のリソース（ここでは Argo のワークフロー）を作る仕組み。EventSource・EventBus・Sensor の 3 つでできている | [platform/manifests/events/](../platform/manifests/events/README.md)、[docs/setup/08-events.md](setup/08-events.md) |
+| EventSource | 外からのイベントを受ける口。ここでは webhook 型で、SeaweedFS の filer からの HTTP POST を受け、EventBus に入れる | [eventsource-raw-uploads.yaml](../platform/manifests/events/eventsource-raw-uploads.yaml) |
+| EventBus | EventSource から Sensor へイベントを運ぶ通り道。ここでは NATS JetStream で、Sensor が止まっていてもイベントを残しておける（72 時間） | [eventbus.yaml](../platform/manifests/events/eventbus.yaml) |
+| Sensor / Trigger | Sensor はイベントを絞り込み（ここでは raw の metadata.json だけ）、条件を満たしたら Trigger を実行する。Trigger はここでは「デバイスを指定した mcap-convert のワークフローを作る」 | [sensor-raw-uploaded.yaml](../platform/manifests/events/sensor-raw-uploaded.yaml) |
+| filer の通知（SeaweedFS） | SeaweedFS のファイル管理部（filer）が、ファイルの作成・上書き・削除を外へ知らせる仕組み。ここでは webhook（HTTP POST）で、raw バケットの作成・上書きだけを知らせる | [platform/values/seaweedfs.yaml](../platform/values/seaweedfs.yaml)（`WEED_NOTIFICATION_WEBHOOK_*`） |

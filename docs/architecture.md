@@ -563,6 +563,45 @@ s3://derived/iceberg/telemetry/{imu,gnss}/{data,metadata}/
 - **保守は手で**（`iceberg-maintenance`）: 1 セッション 1 ファイルで書くので、ファイルが細かくなる。まとめるのは Trino の optimize。
   まとめた後に 1 セッションを作り直すと、そのファイルは PyIceberg が書き直す（他のセッションの行は残る）
 
+## フェーズ 8 時点（Argo Events によるイベント駆動）
+
+raw に `metadata.json` がアップロードされたら、そのデバイスの変換（`mcap-convert`）を自動で起動する。手順は [setup/08-events.md](setup/08-events.md)。
+
+```
+scripts/upload-raw.sh（MCAP → metadata.json）
+   │ S3 PUT
+   ▼
+SeaweedFS の filer ── webhook 通知（/buckets/raw/ の作成・上書き、Bearer トークン）──▶ EventSource raw-uploads（mlops）
+                                                                                        │
+                                                                                        ▼
+                                                                  EventBus default（NATS JetStream 1 台、PVC 1Gi）
+                                                                                        │
+                                                                                        ▼
+                                          Sensor raw-uploaded: キーが …/metadata.json のものだけ通し、device=<id> を取り出す
+                                                                                        │ Workflow を作る
+                                                                                        ▼
+                                          mcap-convert-event-…（device-id=<id>）→ デバイスごとの mutex → RayJob（Kueue）
+```
+
+### 設計判断
+
+- **入口だけ環境に合わせる**: この環境の S3（SeaweedFS）は S3 API のイベント通知に未対応なので、filer の webhook 通知を使う。
+  EventBus から先（Sensor の Trigger、WorkflowTemplate、mutex、Kueue、変換器）は、将来 S3 のイベント通知に替えても同じ。
+  変わるのは EventSource と、Sensor の絞り込み・取り出しの数行（手順書の手順 9 の対応表）
+- **きっかけは metadata.json**: アップロードは MCAP → metadata.json の順で、metadata.json が「セッションが揃った」印。
+  MCAP やマルチパートの一時ファイルのイベントは Sensor で落とす
+- **起動はデバイスごと**: 変換はデバイスを指定すると未処理のセッションを自分で探す。同じデバイスのイベントが続いても、
+  mutex で 1 本ずつ動き、2 本目以降は空振りで終わる（変換は冪等）。セッションごとの起動にはしない
+- **少なくとも 1 回**: Sensor の Trigger は `atLeastOnce: true`。重複して起動しても害が無い作りなので、取りこぼさない方を選ぶ
+- **取りこぼし**: filer は届け先が止まっていると数回やり直して諦める（イベントは失われる）。Sensor が止まっている間のイベントは
+  EventBus に残る。失われたセッションは、デバイスを指定して手で変換して拾う（定期的に拾う仕組みはまだ無い）
+- **EventBus は 1 台**: 検証の目的は仕組みの見極めなので、可用性は扱わない（3 台にすると約 0.6GB 増える）
+- **権限**: Sensor の ServiceAccount は mlops の Workflow の作成・参照だけ。webhook は Bearer トークンが違えば 401
+
+### リソース
+
+Argo Events 一式で約 0.8GB（limits）: controller 256Mi、EventBus（NATS 256Mi + 補助 32Mi × 2）、EventSource 128Mi、Sensor 128Mi。
+
 ## 追加検証 2b: Apache Spark での変換（Ray Data 版との比較）
 
 フェーズ 2 の変換を Spark でも作り、同じクラスタ・同じ入力で比べる（比較の結果は [ray-vs-spark.md](ray-vs-spark.md)）。

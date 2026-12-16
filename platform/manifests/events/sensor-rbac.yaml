@@ -1,0 +1,32 @@
+# Sensor（raw-uploaded）の Pod が使う ServiceAccount と権限。
+# mlops の Workflow を作る（と、作った結果を読む）ことだけを許す。WorkflowTemplate の中身は、
+# 起動された Workflow 自身の ServiceAccount（mcap-pipeline。テンプレートで指定）の権限で動く。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: events-sensor
+  namespace: mlops
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: events-sensor
+  namespace: mlops
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: events-sensor
+  namespace: mlops
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: events-sensor
+subjects:
+  - kind: ServiceAccount
+    name: events-sensor
+    namespace: mlops

@@ -1,0 +1,10 @@
+# Argo Events のイベント駆動の部品（フェーズ 8）。すべて Namespace mlops（ワークフローと同じ場所）。
+# 先に Argo Events の controller（helmfile の argo-events）と、Secret events-webhook-token を作っておく（docs/setup/08-events.md）。
+# testdata/ は確認用の POST の本文で、クラスタには入れない
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - eventbus.yaml
+  - eventsource-raw-uploads.yaml
+  - sensor-rbac.yaml
+  - sensor-raw-uploaded.yaml

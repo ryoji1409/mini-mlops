@@ -54,6 +54,7 @@ CPU だけの小さな Kubernetes クラスタで組み立てて動かす検証�
 | 5 | 動画の索引・データの選別・高速な読み出し（H.265 の GOP 単位の Range GET、DuckDB による選別、経路ラスタ） | [docs/setup/05-video-index.md](docs/setup/05-video-index.md) |
 | 6 | 画像の埋め込み（SigLIP）と LanceDB での検索。検索結果の segment_id を選別に渡して学習用データセットにする | [docs/setup/06-embedding-search.md](docs/setup/06-embedding-search.md) |
 | 7 | 変換器が telemetry を Iceberg の表に書き、Apache Polaris（REST カタログ）で管理し、Trino で読む・保守する | [docs/setup/07-iceberg.md](docs/setup/07-iceberg.md) |
+| 8 | raw へのアップロード（metadata.json）をきっかけに、Argo Events がそのデバイスの変換を自動で起動する（SeaweedFS の filer の通知 → EventSource → EventBus → Sensor） | [docs/setup/08-events.md](docs/setup/08-events.md) |
 | 2b（追加検証） | フェーズ 2 の変換を Apache Spark（Spark Operator + Kueue）でも行い、Ray Data 版と比べる（[比較](docs/ray-vs-spark.md)） | [docs/setup/02b-spark-convert.md](docs/setup/02b-spark-convert.md) |
 
 用語は [docs/glossary.md](docs/glossary.md) に、1 つの MCAP がどのコードを通ってどんなデータになるかは [docs/data-walkthrough.md](docs/data-walkthrough.md) にまとめています。

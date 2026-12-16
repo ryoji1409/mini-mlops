@@ -81,5 +81,31 @@ allInOne:
   extraEnvironmentVars:
     GOMEMLIMIT: 900MiB
 
+    # --- フェーズ 8: raw へのアップロードを Argo Events に知らせる（filer の webhook 通知） ---
+    # SeaweedFS は設定のキーを環境変数でも受け取る（WEED_ + キーを大文字にし、. を _ にしたもの）。
+    # 設定ファイル（notification.toml。チャートの filer.notificationConfig）は使わない:
+    #   チャート 4.52.0 は、その ConfigMap を filer.enabled: true のときしか作らないのに、allInOne の Pod はマウントしに行く。
+    #   この構成（filer.enabled: false）では ConfigMap が無く、Pod が起動できなくなる。
+    # 届け先は Argo Events の EventSource（platform/manifests/events/eventsource-raw-uploads.yaml）
+    WEED_NOTIFICATION_WEBHOOK_ENABLED: "true"
+    WEED_NOTIFICATION_WEBHOOK_ENDPOINT: http://raw-uploads-eventsource-svc.mlops.svc:12000/raw
+    # 作成と上書きだけ（削除・名前の変更は知らせない）。一覧は空白で区切る
+    WEED_NOTIFICATION_WEBHOOK_EVENT_TYPES: create update
+    # raw バケットの中だけ（derived などへの書き込みは知らせない）
+    WEED_NOTIFICATION_WEBHOOK_PATH_PREFIXES: /buckets/raw/
+    # 届け先が応答しないときの再送: 3 回まで、間隔は 2 秒から最大 30 秒。それでも届かなければ諦める（イベントは失われる）
+    WEED_NOTIFICATION_WEBHOOK_MAX_RETRIES: "3"
+    WEED_NOTIFICATION_WEBHOOK_BACKOFF_SECONDS: "2"
+    WEED_NOTIFICATION_WEBHOOK_MAX_BACKOFF_SECONDS: "30"
+    WEED_NOTIFICATION_WEBHOOK_TIMEOUT_SECONDS: "10"
+
+  # 秘密の値は Secret から環境変数で渡す。webhook の Bearer トークン（EventSource の authSecret と同じ値）。
+  # Secret events-webhook-token（storage）が無いと Pod が起動しないので、先に作る（docs/setup/08-events.md 手順 2）
+  secretExtraEnvironmentVars:
+    WEED_NOTIFICATION_WEBHOOK_BEARER_TOKEN:
+      secretKeyRef:
+        name: events-webhook-token
+        key: token
+
   # 単一レプリカなので、Pod 同士を別ノードに分ける設定は不要
   affinity: ""

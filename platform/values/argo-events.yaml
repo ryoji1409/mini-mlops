@@ -1,0 +1,56 @@
+# Argo Events（チャート argo-events 2.4.28 / アプリ v1.9.11）の設定。フェーズ 8 で導入。
+# raw へのアップロード（SeaweedFS の filer の通知）をきっかけに、変換のワークフローを自動で起動する。
+#
+# 構成:
+#   namespace argo-events … controller だけを置く（このチャート）
+#   namespace mlops       … EventBus / EventSource / Sensor（platform/manifests/events）。ワークフローと同じ場所
+#
+# リソース予算: Argo Events 一式で 0.8GB 程度
+#   → controller limit 256Mi + EventBus 約 320Mi + EventSource 128Mi + Sensor 128Mi
+
+crds:
+  install: true
+  # チャートを消しても CRD（EventBus / EventSource / Sensor の定義）は残す（CRD の削除はクラスタ全体に影響するため、手で行う）
+  keep: true
+
+global:
+  image:
+    # 既定の Always だと Pod 起動のたびにレジストリへ問い合わせる。タグはチャートの appVersion（v1.9.11）で固定されている
+    imagePullPolicy: IfNotPresent
+
+configs:
+  nats:
+    # 非推奨の NATS Streaming（STAN）の EventBus は使わない。ただし v1.9.11 の controller は、この一覧が空だと
+    # 起動時の設定の検証（ValidateConfig）で異常終了する。そこで、既定の一覧から latest の組を外し、
+    # 固定した版を 1 組だけ残す（EventBus は JetStream なので、このイメージは取得されず Pod にもならない）
+    versions:
+      - version: 0.22.1
+        natsStreamingImage: nats-streaming:0.22.1
+        metricsExporterImage: natsio/prometheus-nats-exporter:0.8.0
+
+  jetstream:
+    streamConfig:
+      # チャートの既定値（数値の 1000000）のままだと、テンプレートが「1e+06」と出力してしまう。文字列で渡して、整数の形で出す
+      maxMsgs: "1000000"
+      # EventBus は 1 台（検証の目的なので可用性は扱わない）。ストリームの複製も 1 つにする
+      # （チャートの既定 3 のままだと、1 台の NATS ではストリームを作れない）
+      replicas: 1
+    # EventBus（spec.jetstream.version）で選べる版。既定の一覧には latest があるので、固定した 1 組だけにする
+    versions:
+      - version: 2.10.29
+        natsImage: nats:2.10.29
+        metricsExporterImage: natsio/prometheus-nats-exporter:0.14.0
+        configReloaderImage: natsio/nats-server-config-reloader:0.14.0
+        startCommand: /nats-server
+
+controller:
+  # 既定（クラスタ全体を見る）のままにする。
+  # namespaced: true にすると、controller の権限が自分の Namespace（argo-events）の中だけになり、mlops の EventBus などを扱えない
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+
+webhook:
+  # EventSource / Sensor の書式を検証する admission webhook は入れない（メモリ節約）。
+  # 代わりに、適用前に kubectl apply --dry-run=server で確かめる（docs/setup/08-events.md）
+  enabled: false

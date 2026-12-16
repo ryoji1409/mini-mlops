@@ -1,0 +1,39 @@
+# EventSource: raw へのアップロードの知らせを受ける口（webhook 型）。
+#
+# SeaweedFS の filer が、/buckets/raw/ 配下のファイルの作成・上書きを、ここへ HTTP POST で知らせてくる
+# （platform/values/seaweedfs.yaml の allInOne.extraEnvironmentVars の WEED_NOTIFICATION_WEBHOOK_*）。本文の形:
+#   {"key": "/buckets/raw/device=…/date=…/session_id=…/metadata.json", "event_type": "create", "message": {…}}
+# 受けたイベントは EventBus に入れるだけで、絞り込みや起動は Sensor（sensor-raw-uploaded.yaml）が行う。
+#
+# 将来の S3 のイベント（S3 API のイベント通知の形式）を使う構成では、この EventSource だけを
+# キューから読む型に差し替える。EventBus から先は同じまま使う（docs/setup/08-events.md の対応表）。
+#
+# クラスタ内から呼ばれる Service（raw-uploads-eventsource-svc:12000）は、Argo Events が spec.service から作る。
+apiVersion: argoproj.io/v1alpha1
+kind: EventSource
+metadata:
+  name: raw-uploads
+  namespace: mlops
+spec:
+  service:
+    ports:
+      - port: 12000
+        targetPort: 12000
+  webhook:
+    # イベント名「raw」。Sensor は eventSourceName: raw-uploads / eventName: raw で受ける
+    raw:
+      port: "12000"
+      endpoint: /raw
+      method: POST
+      # このサーバーの URL（定義上の必須項目。表示用で、待ち受けには port / endpoint が使われる）
+      url: http://raw-uploads-eventsource-svc.mlops.svc:12000
+      # 「Authorization: Bearer <トークン>」が一致しない POST は 401 で断る（クラスタ内の誰でも変換を起動できる状態にしない）。
+      # 同じトークンを SeaweedFS にも渡している（Secret events-webhook-token は mlops と storage の両方に作る）
+      authSecret:
+        name: events-webhook-token
+        key: token
+  template:
+    container:
+      resources:
+        requests: { cpu: 20m, memory: 64Mi }
+        limits: { cpu: 200m, memory: 128Mi }

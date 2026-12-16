@@ -163,6 +163,10 @@ worker は、driver が読んだカタログの設定をタスクの引数で受
   RayJob 自体は ownerReference でワークフローに紐づき、ワークフローが消える（7 日後）と一緒に消える。
 - **同時実行**: mutex 名を `mcap-convert-<device-id>` にして、**同じデバイスのワークフローは 1 つずつ**（同じセッションの取り合いを防ぐ）。
   別のデバイスは並んで動き、RayJob の順番は Kueue が決める。device-id を空にした全デバイスの実行は、デバイス指定の実行と同時に投げない。
+- **イベントからの起動**（フェーズ 8）: raw に `metadata.json` がアップロードされると、Argo Events の Sensor が
+  そのデバイスを指定した `mcap-convert-event-…` を作る（ラベル `mini-mlops/triggered-by=argo-events`）。
+  **イベント駆動を有効にしている間は、全デバイスの実行を手で投げない**（デバイス指定の実行と別のロックになるため）。
+  手順は [docs/setup/08-events.md](../docs/setup/08-events.md)、部品は [platform/manifests/events/](../platform/manifests/events/README.md)。
 - **ログ**: 各ステップのログは `s3://argo-artifacts/mlops/<ワークフロー名>/<Pod 名>/` に保存（Pod が消えても UI から見られる）。
   RayJob のジョブログは submitter Pod（`kubectl -n mlops logs job/<RayJob 名>`）で見る。
 

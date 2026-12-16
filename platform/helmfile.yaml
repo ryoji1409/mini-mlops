@@ -55,6 +55,16 @@ releases:
     values:
       - values/argo-workflows.yaml
 
+  # イベント駆動の起動（raw へのアップロード → 変換のワークフロー）。フェーズ 8 で導入。
+  # controller だけを argo-events に置く。EventBus / EventSource / Sensor は platform/manifests/events（mlops）
+  - name: argo-events
+    namespace: argo-events
+    createNamespace: true
+    chart: argo/argo-events
+    version: 2.4.28
+    values:
+      - values/argo-events.yaml
+
   # Ray クラスタの operator（RayJob を作ると head / worker の Pod を立てる）。フェーズ 2 で導入。
   - name: kuberay-operator
     namespace: ray-system

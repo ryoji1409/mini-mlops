@@ -1,0 +1,79 @@
+# Sensor: raw の metadata.json がアップロードされたら、そのデバイスの変換（WorkflowTemplate mcap-convert）を起動する。
+#
+# なぜ metadata.json か: アップロードでは MCAP → metadata.json の順に上げ、metadata.json が「セッションが揃った印」になる
+#   （scripts/upload-raw.sh）。MCAP のイベントや、大きな MCAP のマルチパートの一時ファイル（/buckets/raw/.uploads/…）は落とす。
+# なぜデバイスごとか: mcap-convert はデバイスを指定すると、そのデバイスの未処理のセッションを自分で探して変換する。
+#   同じデバイスのワークフローは、テンプレートの synchronization（デバイスごとの mutex）で 1 本ずつ動く。
+#   同じデバイスのイベントが続けて来ても、2 本目以降は「処理済みなのでスキップ」で終わる（変換は冪等）。
+#
+# 将来の S3 のイベントの構成で変わるのは、下の「★」の 2 か所だけ:
+#   - 絞り込み: body.key → body.Records.0.s3.object.key（キーにバケット名は入らない）、
+#               body.event_type が create / update → body.Records.0.eventName が ObjectCreated: で始まる
+#   - 取り出し: .Input.body.key → .Input.body.Records.0.s3.object.key（キューの型によっては本文が文字列で届くので、その場合は先に解釈する）
+apiVersion: argoproj.io/v1alpha1
+kind: Sensor
+metadata:
+  name: raw-uploaded
+  namespace: mlops
+spec:
+  template:
+    # Workflow を作る権限だけを持つ ServiceAccount（sensor-rbac.yaml）
+    serviceAccountName: events-sensor
+    container:
+      resources:
+        requests: { cpu: 20m, memory: 64Mi }
+        limits: { cpu: 200m, memory: 128Mi }
+  dependencies:
+    - name: raw
+      eventSourceName: raw-uploads
+      eventName: raw
+      # ★ 絞り込み（すべて満たすものだけ通す）。value は正規表現で、部分一致で判定されるので ^ と $ で全体を固定する
+      filters:
+        dataLogicalOperator: and
+        data:
+          # 作成と上書き（同じキーへのアップロードし直しは update になる）。削除・名前の変更は無視する
+          - path: body.event_type
+            type: string
+            value:
+              - "^create$"
+              - "^update$"
+          # raw の「device=…/date=…/session_id=…/metadata.json」だけ
+          - path: body.key
+            type: string
+            value:
+              - '^/buckets/raw/device=[^/]+/date=[^/]+/session_id=[^/]+/metadata\.json$'
+  triggers:
+    - template:
+        name: mcap-convert
+        k8s:
+          operation: create
+          source:
+            resource:
+              apiVersion: argoproj.io/v1alpha1
+              kind: Workflow
+              metadata:
+                generateName: mcap-convert-event-
+                namespace: mlops
+                labels:
+                  # イベントから起動したワークフローの目印（argo list -l mini-mlops/triggered-by=argo-events で数える）
+                  mini-mlops/triggered-by: argo-events
+              spec:
+                workflowTemplateRef:
+                  name: mcap-convert
+                arguments:
+                  parameters:
+                    - name: device-id
+                      value: ""   # 下の parameters で、イベントのキーから取り出した値に置き換える
+          parameters:
+            # ★ 取り出し: キーの「device=<id>」から <id> を取り出して、device-id に入れる
+            - src:
+                dependencyName: raw
+                dataTemplate: '{{ regexFind "device=[^/]+" .Input.body.key | trimPrefix "device=" }}'
+              dest: spec.arguments.parameters.0.value
+      # 「少なくとも 1 回」で起動する（既定は「多くても 1 回」で、起動に失敗したイベントは捨てられる）。
+      # 将来のキューも少なくとも 1 回の配送なので、重複が来る前提に揃える（重複しても変換は空振りで終わる）
+      atLeastOnce: true
+      # Workflow の作成に失敗したら（API の一時的なエラーなど）、5 秒おきに 3 回までやり直す
+      retryStrategy:
+        steps: 3
+        duration: 5s
