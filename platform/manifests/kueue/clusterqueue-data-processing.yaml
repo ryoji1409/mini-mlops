@@ -3,8 +3,13 @@
 # クォータの考え方（詳しくは docs/architecture.md の「フェーズ 3」）:
 #   変換 1 本 = head 500m/2560Mi + worker 2 × 500m/1Gi + submitter 100m/256Mi = 1.6 CPU / 4.75Gi（requests の合計）
 #   nominalQuota（自分の枠）  2 CPU / 5.5Gi … 変換 1 本分
-#   borrowingLimit（借りる上限）2 CPU / 4.5Gi … training が空いていれば、その枠を全部借りて 2 本目を動かせる
-#   3 本目は Cohort 全体の枠（4 CPU）を超えるので、必ず待つ（= 実際のノードの空き 約 4.5 CPU の内側に収める）
+#   borrowingLimit（借りる上限）0 … training の枠は借りない。変換は必ず 1 本ずつ
+#
+# フェーズ 3 では borrowingLimit を 2 CPU / 4.5Gi にして、training が空いていれば 2 本目を動かしていた。
+# フェーズ 7・8 で Trino・Polaris・Argo Events が増え、各ノード（CPU 2）の空きが 0.3〜0.5 CPU に細切れになった。
+# Kueue は CPU の合計しか見ないので 2 本目を受け入れるが、Ray の worker（0.5 CPU）を置けるノードが無く、
+# 2 つの Ray クラスタが head だけで互いに待ち続けた（フェーズ 8 の確認 3、docs/setup/08-events.md）。
+# 枠を「実際に置ける量」に合わせるため、借りない設定にした（フェーズ 8）
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
 metadata:
@@ -27,10 +32,10 @@ spec:
           resources:
             - name: cpu
               nominalQuota: "2"
-              borrowingLimit: "2"
+              borrowingLimit: "0"
             - name: memory
               nominalQuota: 5.5Gi
-              borrowingLimit: 4.5Gi
+              borrowingLimit: "0"
   # プリエンプション（実行中のジョブを止めて枠を空ける）は使わない。「待たせるだけ」で運用する。
   # （既定値も Never だが、方針として明示する）
   #   withinClusterQueue  … 同じキュー内で、優先度の低いジョブを止めて高いジョブを入れるか

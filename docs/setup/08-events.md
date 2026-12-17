@@ -39,6 +39,8 @@ EventSource raw-uploads（webhook 型、mlops）──▶ EventBus default（NAT
 ## 前提
 
 - フェーズ 7 まで終わっている（変換が Iceberg の表に書き、Trino で数えられる）
+- zsh で、手順のコマンドを行末のコメント（`# …`）ごと貼るときは、先に `setopt interactivecomments` を実行しておく
+  （既定の zsh は対話中の `#` をコメントとして扱わず、`grep: #: No such file or directory` などになる。`~/.zshrc` に書いておくと毎回不要）
 - ホストのシェルで `.env` を読み込み（`set -a; source .env; set +a`）、S3 の port-forward（`localhost:8333`）が動いている
 - メモリ: Argo Events 一式で約 0.8GB（controller 256Mi、EventBus 約 320Mi、EventSource 128Mi、Sensor 128Mi。limits の合計）
 - **イベント駆動を有効にしている間は、全デバイスの変換（`device-id` を空にした `mcap-convert`）を手で投げない**。
@@ -123,10 +125,27 @@ sensor.argoproj.io/raw-uploaded       …
 
 NAME                                          READY   STATUS    RESTARTS   AGE
 eventbus-default-js-0                         3/3     Running   0          …
-raw-uploads-eventsource-…                     1/1     Running   0          …
-raw-uploaded-sensor-…                         1/1     Running   0          …
+raw-uploads-eventsource-…                     1/1     Running   3          …
+raw-uploaded-sensor-…                         1/1     Running   4          …
 
 eventbus-default-js-vol-eventbus-default-js-0   Bound   …   1Gi   RWO   longhorn   …
+```
+
+初めて入れたときは、EventSource と Sensor が数回再起動します（RESTARTS が 3〜4。2026-12-18 の実行で確認）。
+3 つを同時に適用するので、EventBus の Service（`eventbus-default-js-svc`）ができる前に起動し、
+接続先が見つからずに終わる（ログに `lookup eventbus-default-js-svc.mlops.svc … no such host`）ためです。
+EventBus の Pod が Running になれば、自動で起動し直して動き始めます。ログで確かめます。
+
+```bash
+kubectl -n mlops logs -l sensor-name=raw-uploaded --tail=20 | grep -o '"msg":"[^"]*"'
+```
+
+期待される出力（最後に、EventBus のイベントの購読を始めている）:
+
+```
+"msg":"Connected to NATS Jetstream server."
+…
+"msg":"Subscribing to subject default.raw-uploads.raw with durable name group-…"
 ```
 
 ## 5. 偽のイベントで Sensor を確かめる（SeaweedFS はまだ触らない）
@@ -195,7 +214,13 @@ kubectl -n storage logs deploy/seaweedfs-all-in-one | grep -i 'notification'
 … Configure notification message queue for webhook
 ```
 
-止まっていた時間（`rollout status` が戻るまで）を記録します。port-forward（8333）は Pod が変わると切れるので、張り直します。
+止まっていた時間（`rollout status` が戻るまで）を記録します。
+**S3 の port-forward（8333）は Pod が変わると切れるので、手順 7 の前に必ず張り直します**
+（張り直さないと、手順 7 のアップロードが `Could not connect to the endpoint URL` で失敗する）。
+
+```bash
+kubectl -n storage port-forward svc/seaweedfs-all-in-one 8333:8333 &
+```
 
 ## 7. 本物のアップロードで確かめる
 
@@ -232,7 +257,17 @@ aws s3 cp "$M" "s3://raw/$K" --only-show-errors \
 
 sleep 15
 argo -n mlops get @latest | grep -E 'device-id|Status'     # dev-801 のワークフローがもう 1 本、Succeeded
-argo -n mlops logs @latest | grep -E '未処理|スキップ' | head   # 処理するセッションが無い
+# discover の出力 pending（未処理のセッション数）が 0 で、convert が Skipped であること
+kubectl -n mlops get workflow "$(argo -n mlops list -l mini-mlops/triggered-by=argo-events -o name | head -1)" -o json \
+  | python3 -c "import json,sys; [print(n['displayName'], n['phase'], [p.get('value') for p in (n.get('outputs') or {}).get('parameters', []) if p['name'] == 'pending']) for n in json.load(sys.stdin)['status']['nodes'].values() if n.get('type') in ('Pod', 'Skipped')]"
+```
+
+期待される出力（順不同）:
+
+```
+discover Succeeded ['0']
+convert Skipped []
+validate Succeeded []
 ```
 
 Trino の dev-801 の件数が、確認 1 と同じであることを確かめます。
@@ -250,21 +285,46 @@ watch -n 10 'argo -n mlops list -l mini-mlops/triggered-by=argo-events | head -8
 ```
 
 記録すること: ワークフローの本数（6）、そのうち空振り（変換したセッション 0 件）の本数、最初の起動から全部終わるまでの時間。
+
+**今の設定では、別々のデバイスの変換も 1 本ずつ動きます**（Kueue の `data-processing` は training の枠を借りない）。
+待っている RayJob は `Suspended` になり、Ray の Pod は作られません。
+
+この設定にしたのは、2026-12-18 の実行で次のことが起きたためです（当時は training の枠を借りて 2 本同時に動けた）。
+**別々のデバイスの変換が同時に動くと、ノードの CPU が足りなくなることがあります**。
+Kueue は枠（CPU の合計）を見て 2 つの RayJob を受け入れますが、各ノードの空きが Ray の worker の要求（CPU 0.5）に満たないと、
+2 つの Ray クラスタがどちらも head だけで止まり、互いに空きを待ち続けます。次のように見えたら、この状態です。
+
+```bash
+kubectl -n mlops get pods | grep -E 'mcap-convert-.*-(head|worker)'   # worker が Pending のまま数分たつ
+kubectl -n mlops describe pod <Pending の worker> | tail -3              # Insufficient cpu
+```
+
+抜けるには、片方のデバイスの変換を止めます。**ワークフローを止めるだけでは RayJob は消えない**ので、RayJob も消します
+（消さないと、空きができたときに RayJob が動き出し、同じデバイスの次のワークフローの変換と重なる）。
+
+```bash
+argo -n mlops stop <止めるワークフロー>
+kubectl -n mlops get rayjobs -o 'custom-columns=NAME:.metadata.name,OWNER:.metadata.ownerReferences[0].name'   # そのワークフローの RayJob を探す
+kubectl -n mlops delete rayjob <その RayJob>
+```
+
+止めたデバイスのセッションは、そのデバイスで待っているワークフローが変換します（待っているものが無ければ、デバイスを指定して手で submit する）。
 Trino の dev-802〜804 の件数が、それぞれ 2 セッション分あることを確かめます。
 
 ### 確認 4: 止まっている間のアップロード
 
 **(a) 受け口（EventSource）を止める → 失われる**
 
-filer は送れなければ数回（設定は 3 回、間隔は最大 30 秒）やり直し、それでも駄目なら諦めます。
+filer は送れなければ数回（設定は 3 回）やり直し、それでも駄目なら諦めます（dead letter としてログに残る）。
+2026-12-18 の実行では、アップロードから約 11 秒で諦めた（16:48:55・59・49:06 の 3 回失敗 → dead letter）。
 
 ```bash
 kubectl -n mlops delete eventsource raw-uploads          # 受け口を消す（後で apply し直す）
 (cd apps/mcap-generator && uv run mcap-generate --devices 1 --sessions-per-device 1 --first-device 805 --seed 805 --out ../../output/events4a)
 scripts/upload-raw.sh output/events4a
 
-sleep 120                                                # filer のやり直しが尽きるのを待つ
-kubectl -n storage logs deploy/seaweedfs-all-in-one --since=5m | grep -i webhook | tail -5   # 送れなかったログ
+sleep 30                                                 # filer のやり直しが尽きるのを待つ（実際は 10 秒ほどで諦める）
+kubectl -n storage logs deploy/seaweedfs-all-in-one --since=5m | grep -iE 'metadata.json|dead letter' | cut -c1-160   # 送れなかったログと、諦めた印
 kubectl apply -k platform/manifests/events               # 受け口を戻す
 sleep 30
 argo -n mlops list -l mini-mlops/triggered-by=argo-events | head -3   # dev-805 のワークフローは作られていない
@@ -334,6 +394,7 @@ aws s3 ls s3://raw/ | grep -E 'device=dev-80[1-6]/'      # 消す前に確かめ
 
 | 症状 | 原因 | 対処 |
 |---|---|---|
+| 手順 4 で EventSource / Sensor が数回再起動する。ログに `no such host`（`eventbus-default-js-svc`） | EventBus の Service ができる前に起動した（同時に適用したため） | EventBus の Pod が Running になれば自動で直る。再起動が続くときは `kubectl -n mlops get eventbus default -o yaml` の status を見る |
 | 手順 3 で controller が `CrashLoopBackOff`、ログに `Global configuration file validation failed` | controller の設定の版一覧（nats / jetstream）のどちらかが空 | `platform/values/argo-events.yaml` の `configs.nats.versions` と `configs.jetstream.versions` に 1 組ずつあることを確かめる（v1.9.11 は使わない NATS Streaming の版も 1 つ要る） |
 | 手順 5 の偽の POST が全部 401 | トークンが違う（Secret を作った後に `.env` を変えた、`source` し忘れ） | 手順 2 をやり直し、EventSource の Pod を消して作り直させる（`kubectl -n mlops delete pod -l eventsource-name=raw-uploads`） |
 | SeaweedFS の Pod が `CreateContainerConfigError` | Secret `events-webhook-token` が storage に無い | 手順 2 で storage にも作る |
@@ -341,4 +402,5 @@ aws s3 ls s3://raw/ | grep -E 'device=dev-80[1-6]/'      # 消す前に確かめ
 | filer のログに `Configure notification message queue for webhook` が出ない | 通知の環境変数が Pod に入っていない | `kubectl -n storage get deploy seaweedfs-all-in-one -o yaml \| grep WEED_NOTIFICATION` で確かめ、無ければ手順 6 をやり直す |
 | EventBus の Pod が `Pending` | PVC が Longhorn に置けない（ノードのディスクの空き） | `kubectl -n mlops describe pvc` で理由を見る。フェーズ 0 のよくあるエラーを参照 |
 | Sensor のログに `forbidden: … cannot create resource "workflows"` | Sensor の ServiceAccount の権限が無い | `kubectl apply -k platform/manifests/events` で `sensor-rbac.yaml` が入っているか確かめる |
+| まとめてアップロードした後、Ray の worker が `Pending`（`Insufficient cpu`）のまま進まない | Kueue が複数の RayJob を受け入れたが、どのノードにも worker を置く CPU の空きが無い | 手順 7 の確認 3 のとおり、片方のワークフローを止め、その RayJob も消す |
 | 同じデバイスのワークフローが並んで変換している | 全デバイスの実行（device-id 空）を手で投げた | 前提のとおり、イベント駆動の間は全デバイスの実行を投げない。並んでしまったら、終わるのを待って validate で確かめる |

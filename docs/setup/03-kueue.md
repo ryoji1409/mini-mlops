@@ -191,6 +191,14 @@ argo logs -n mlops @latest | grep -E "変換対象|検証結果"
 
 ## 7. 待ち行列と貸し借り（完了条件 2・4）
 
+> **フェーズ 8 で設定を変えました。** 今の `data-processing` は training の枠を借りない（`borrowingLimit: 0`）ので、
+> この手順のとおりに投げても **2 本同時にはならず、1 本ずつ** 受け入れられます（`borrowed` は 0 のまま）。
+> Trino・Polaris・Argo Events が増えて、各ノードの CPU の空きが Ray の worker を置けないほど細切れになり、
+> 2 本目を受け入れると Ray の worker が置けずに止まったためです（[08-events.md](08-events.md) の確認 3）。
+> 貸し借りを試したいときは、[clusterqueue-data-processing.yaml](../../platform/manifests/kueue/clusterqueue-data-processing.yaml) の
+> `borrowingLimit` を一時的に元の値（CPU 2 / メモリ 4.5Gi）に戻し、ノードに空きがあることを `kubectl top nodes` などで確かめてから行います。
+> なお、学習のワークフローの 1 段目（データセット作成の Job）も data-processing に並ぶので、変換が動いている間はその終わりを待ちます。
+
 4 デバイス分を同時に投げます。`force=true` は、手順 6 で変換済みの dev-011 も作り直して、4 本とも実際に Ray を動かすためです。
 
 ```bash
